@@ -1,0 +1,3246 @@
+./tempCodeRunnerFile.py:#!/usr/bin/env python3
+./tempCodeRunnerFile.py:import sys
+./tempCodeRunnerFile.py:import tkinter as tk
+./tempCodeRunnerFile.py:from gui_old import SfMGUI
+./tempCodeRunnerFile.py:
+./tempCodeRunnerFile.py:if __name__ == "__main__":
+./tempCodeRunnerFile.py:    try:
+./tempCodeRunnerFile.py:        root = tk.Tk()
+./tempCodeRunnerFile.py:        app = SfMGUI(root)
+./tempCodeRunnerFile.py:        root.mainloop()
+./tempCodeRunnerFile.py:    except ImportError as e:
+./tempCodeRunnerFile.py:        print("GUI dependencies missing. Please install required packages.")
+./tempCodeRunnerFile.py:        print(f"Error: {e}")
+./tempCodeRunnerFile.py:        sys.exit(1)
+./sfm/ai_depth.py:import numpy as np
+./sfm/ai_depth.py:
+./sfm/ai_depth.py:class AIDepthEstimator:
+./sfm/ai_depth.py:    def __init__(self, model_name="MiDaS_small"):
+./sfm/ai_depth.py:        print("AI depth module loaded (stub).")
+./sfm/ai_depth.py:        self.model = None
+./sfm/ai_depth.py:
+./sfm/ai_depth.py:    def estimate_depth(self, image):
+./sfm/ai_depth.py:        h, w = image.shape[:2]
+./sfm/ai_depth.py:        return np.ones((h, w), dtype=np.float32) * 2.0
+./sfm/ai_depth.py:
+./sfm/ai_depth.py:    def depth_to_pointcloud(self, depth_map, image, K, R, t):
+./sfm/ai_depth.py:        h, w = depth_map.shape
+./sfm/ai_depth.py:        points = []
+./sfm/ai_depth.py:        colors = []
+./sfm/ai_depth.py:        for v in range(0, h, 2):
+./sfm/ai_depth.py:            for u in range(0, w, 2):
+./sfm/ai_depth.py:                d = depth_map[v, u]
+./sfm/ai_depth.py:                if d <= 0:
+./sfm/ai_depth.py:                    continue
+./sfm/ai_depth.py:                x = (u - K[0,2]) * d / K[0,0]
+./sfm/ai_depth.py:                y = (v - K[1,2]) * d / K[1,1]
+./sfm/ai_depth.py:                z = d
+./sfm/ai_depth.py:                pt_cam = np.array([x, y, z])
+./sfm/ai_depth.py:                pt_world = R.T @ (pt_cam - t)
+./sfm/ai_depth.py:                points.append(pt_world)
+./sfm/ai_depth.py:                colors.append(image[v, u][::-1])
+./sfm/ai_depth.py:        return np.array(points), np.array(colors)
+./sfm/reconstruction.py:import numpy as np
+./sfm/reconstruction.py:import cv2
+./sfm/reconstruction.py:from .utils import linear_triangulation
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:class IncrementalSfM:
+./sfm/reconstruction.py:    def __init__(self, camera):
+./sfm/reconstruction.py:        self.camera = camera
+./sfm/reconstruction.py:        self.images = []
+./sfm/reconstruction.py:        self.keypoints = []
+./sfm/reconstruction.py:        self.descriptors = []
+./sfm/reconstruction.py:        self.lines = []
+./sfm/reconstruction.py:        self.line_descriptors = []
+./sfm/reconstruction.py:        
+./sfm/reconstruction.py:        self.poses_dict = {} # img_idx -> (R, t)
+./sfm/reconstruction.py:        self.tracks = []
+./sfm/reconstruction.py:        self.track_colors = []
+./sfm/reconstruction.py:        self.track_observations = [] # list of dicts: {img_idx: kp_idx}
+./sfm/reconstruction.py:        self.registered_kp = {} # img_idx -> set of kp_idx
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:        # Required placeholders for the GUI
+./sfm/reconstruction.py:        self.line_tracks = []
+./sfm/reconstruction.py:        self.line_track_colors = []
+./sfm/reconstruction.py:        self.line_observations = []
+./sfm/reconstruction.py:        self.poses = []
+./sfm/reconstruction.py:        self.camera_poses = []
+./sfm/reconstruction.py:        self.image_indices = []
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:    def run(self, images, keypoints, descriptors, lines_list, line_descriptors_list,
+./sfm/reconstruction.py:            match_graph, line_match_data,
+./sfm/reconstruction.py:            min_pnp_matches=15, pnp_reproj_error=8.0, min_pnp_inliers=8, match_2d3d_ratio=0.75):
+./sfm/reconstruction.py:        
+./sfm/reconstruction.py:        print("\n--- INITIATING SCALE-ALIGNED INCREMENTAL SFM ---")
+./sfm/reconstruction.py:        self.images = images
+./sfm/reconstruction.py:        self.keypoints = keypoints
+./sfm/reconstruction.py:        for i in range(len(images)):
+./sfm/reconstruction.py:            self.registered_kp[i] = set()
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:        # 1. Select the Best Initial Pair (The Seed)
+./sfm/reconstruction.py:        best_pair = None
+./sfm/reconstruction.py:        max_inliers = 0
+./sfm/reconstruction.py:        for pair, matches in match_graph.items():
+./sfm/reconstruction.py:            if len(matches) > max_inliers:
+./sfm/reconstruction.py:                max_inliers = len(matches)
+./sfm/reconstruction.py:                best_pair = pair
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:        if best_pair is None:
+./sfm/reconstruction.py:            raise RuntimeError("No geometric matches found between any images.")
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:        ref_img, tgt_img = best_pair
+./sfm/reconstruction.py:        matches = match_graph[best_pair]
+./sfm/reconstruction.py:        print(f"Selected Seed Pair: {ref_img} and {tgt_img} ({len(matches)} robust matches).")
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:        pts1 = np.float32([keypoints[ref_img][m[0]].pt for m in matches])
+./sfm/reconstruction.py:        pts2 = np.float32([keypoints[tgt_img][m[1]].pt for m in matches])
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:        # 2. Recover relative pose
+./sfm/reconstruction.py:        E, mask = cv2.findEssentialMat(pts1, pts2, self.camera.K, method=cv2.RANSAC, prob=0.999, threshold=1.0)
+./sfm/reconstruction.py:        _, R, t, mask_pose = cv2.recoverPose(E, pts1, pts2, self.camera.K, mask=mask)
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:        self.poses_dict[ref_img] = (np.eye(3), np.zeros(3))
+./sfm/reconstruction.py:        self.poses_dict[tgt_img] = (R, t.flatten())
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:        P1 = self.camera.get_projection_matrix(*self.poses_dict[ref_img])
+./sfm/reconstruction.py:        P2 = self.camera.get_projection_matrix(*self.poses_dict[tgt_img])
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:        # 3. Triangulate Initial Points (Setting the Global Scale)
+./sfm/reconstruction.py:        pts3d = linear_triangulation(pts1, pts2, P1, P2)
+./sfm/reconstruction.py:        mask_pose = mask_pose.ravel().astype(bool)
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:        added = 0
+./sfm/reconstruction.py:        for k in range(len(pts3d)):
+./sfm/reconstruction.py:            if not mask_pose[k] or pts3d[k][2] <= 0: continue
+./sfm/reconstruction.py:            
+./sfm/reconstruction.py:            # Strict Reprojection Filter
+./sfm/reconstruction.py:            pt_h = np.append(pts3d[k], 1.0)
+./sfm/reconstruction.py:            p1 = P1 @ pt_h; p1 = p1[:2] / p1[2]
+./sfm/reconstruction.py:            p2 = P2 @ pt_h; p2 = p2[:2] / p2[2]
+./sfm/reconstruction.py:            if np.linalg.norm(p1 - pts1[k]) > 4.0 or np.linalg.norm(p2 - pts2[k]) > 4.0:
+./sfm/reconstruction.py:                continue
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:            idx1, idx2 = matches[k][0], matches[k][1]
+./sfm/reconstruction.py:            x, y = int(pts1[k][0]), int(pts1[k][1])
+./sfm/reconstruction.py:            color = images[ref_img][y, x][::-1] if (0 <= y < images[ref_img].shape[0] and 0 <= x < images[ref_img].shape[1]) else [128,128,128]
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:            self.tracks.append(pts3d[k])
+./sfm/reconstruction.py:            self.track_colors.append(color)
+./sfm/reconstruction.py:            self.track_observations.append({ref_img: idx1, tgt_img: idx2})
+./sfm/reconstruction.py:            self.registered_kp[ref_img].add(idx1)
+./sfm/reconstruction.py:            self.registered_kp[tgt_img].add(idx2)
+./sfm/reconstruction.py:            added += 1
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:        print(f"-> Seed initialized. Triangulated {added} 3D points.")
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:        # 4. Iteratively Add Cameras (Propagating Scale and Alignment)
+./sfm/reconstruction.py:        registered = {ref_img, tgt_img}
+./sfm/reconstruction.py:        changed = True
+./sfm/reconstruction.py:        
+./sfm/reconstruction.py:        while changed:
+./sfm/reconstruction.py:            changed = False
+./sfm/reconstruction.py:            for i in range(len(images)):
+./sfm/reconstruction.py:                if i in registered: continue
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:                # Find precise 2D-3D matches using the tracked graph, NOT descriptors
+./sfm/reconstruction.py:                pts2d, pts3d, kp_indices, pt3d_indices = [], [], [], []
+./sfm/reconstruction.py:                
+./sfm/reconstruction.py:                for pt_idx, obs in enumerate(self.track_observations):
+./sfm/reconstruction.py:                    for reg_img, reg_kp in obs.items():
+./sfm/reconstruction.py:                        pair = (min(reg_img, i), max(reg_img, i))
+./sfm/reconstruction.py:                        if pair in match_graph:
+./sfm/reconstruction.py:                            for m in match_graph[pair]:
+./sfm/reconstruction.py:                                if pair[0] == reg_img and m[0] == reg_kp:
+./sfm/reconstruction.py:                                    pts2d.append(keypoints[i][m[1]].pt)
+./sfm/reconstruction.py:                                    pts3d.append(self.tracks[pt_idx])
+./sfm/reconstruction.py:                                    kp_indices.append(m[1])
+./sfm/reconstruction.py:                                    pt3d_indices.append(pt_idx)
+./sfm/reconstruction.py:                                    break
+./sfm/reconstruction.py:                                elif pair[1] == reg_img and m[1] == reg_kp:
+./sfm/reconstruction.py:                                    pts2d.append(keypoints[i][m[0]].pt)
+./sfm/reconstruction.py:                                    pts3d.append(self.tracks[pt_idx])
+./sfm/reconstruction.py:                                    kp_indices.append(m[0])
+./sfm/reconstruction.py:                                    pt3d_indices.append(pt_idx)
+./sfm/reconstruction.py:                                    break
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:                if len(pts2d) < min_pnp_matches:
+./sfm/reconstruction.py:                    continue
+./sfm/reconstruction.py:                    
+./sfm/reconstruction.py:                pts2d, pts3d = np.float32(pts2d), np.float32(pts3d)
+./sfm/reconstruction.py:                ret, rvec, t, inliers = cv2.solvePnPRansac(pts3d, pts2d, self.camera.K, None,
+./sfm/reconstruction.py:                                                           iterationsCount=2000, reprojectionError=pnp_reproj_error, confidence=0.99)
+./sfm/reconstruction.py:                if not ret or inliers is None or len(inliers) < min_pnp_inliers:
+./sfm/reconstruction.py:                    continue
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:                rvec_ref, t_ref = cv2.solvePnPRefineLM(pts3d[inliers.flatten()], pts2d[inliers.flatten()], self.camera.K, None, rvec, t)
+./sfm/reconstruction.py:                R, _ = cv2.Rodrigues(rvec_ref)
+./sfm/reconstruction.py:                
+./sfm/reconstruction.py:                self.poses_dict[i] = (R, t_ref.flatten())
+./sfm/reconstruction.py:                registered.add(i)
+./sfm/reconstruction.py:                changed = True
+./sfm/reconstruction.py:                print(f"-> Securely Aligned Image {i} (PnP Inliers: {len(inliers)})")
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:                # Lock in the observations
+./sfm/reconstruction.py:                for inl_idx in inliers.flatten():
+./sfm/reconstruction.py:                    pt_idx = pt3d_indices[inl_idx]
+./sfm/reconstruction.py:                    kp_idx = kp_indices[inl_idx]
+./sfm/reconstruction.py:                    self.track_observations[pt_idx][i] = kp_idx
+./sfm/reconstruction.py:                    self.registered_kp[i].add(kp_idx)
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:                # Grow the point cloud securely
+./sfm/reconstruction.py:                self.triangulate_new_points(i, images, keypoints, match_graph)
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:        # 5. Finalize output for the GUI
+./sfm/reconstruction.py:        self.image_indices = list(self.poses_dict.keys())
+./sfm/reconstruction.py:        self.poses = [self.poses_dict[idx] for idx in self.image_indices]
+./sfm/reconstruction.py:        self.camera_poses = self.poses
+./sfm/reconstruction.py:        print(f"\nSfM Assembly Complete! Total Aligned 3D points: {len(self.tracks)}")
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:    def triangulate_new_points(self, new_img, images, keypoints, match_graph):
+./sfm/reconstruction.py:        P2 = self.camera.get_projection_matrix(*self.poses_dict[new_img])
+./sfm/reconstruction.py:        added = 0
+./sfm/reconstruction.py:        
+./sfm/reconstruction.py:        for reg_img in list(self.poses_dict.keys()):
+./sfm/reconstruction.py:            if reg_img == new_img: continue
+./sfm/reconstruction.py:            pair = (min(reg_img, new_img), max(reg_img, new_img))
+./sfm/reconstruction.py:            if pair not in match_graph: continue
+./sfm/reconstruction.py:            
+./sfm/reconstruction.py:            P1 = self.camera.get_projection_matrix(*self.poses_dict[reg_img])
+./sfm/reconstruction.py:            matches = match_graph[pair]
+./sfm/reconstruction.py:            
+./sfm/reconstruction.py:            pts1, pts2, k1, k2 = [], [], [], []
+./sfm/reconstruction.py:            for m in matches:
+./sfm/reconstruction.py:                idx1 = m[0] if pair[0] == reg_img else m[1]
+./sfm/reconstruction.py:                idx2 = m[1] if pair[0] == reg_img else m[0]
+./sfm/reconstruction.py:                
+./sfm/reconstruction.py:                # O(1) Lookup: Skip if already part of the cloud
+./sfm/reconstruction.py:                if idx1 in self.registered_kp[reg_img] or idx2 in self.registered_kp[new_img]:
+./sfm/reconstruction.py:                    continue
+./sfm/reconstruction.py:                    
+./sfm/reconstruction.py:                pts1.append(keypoints[reg_img][idx1].pt)
+./sfm/reconstruction.py:                pts2.append(keypoints[new_img][idx2].pt)
+./sfm/reconstruction.py:                k1.append(idx1)
+./sfm/reconstruction.py:                k2.append(idx2)
+./sfm/reconstruction.py:
+./sfm/reconstruction.py:            if len(pts1) < 2: continue
+./sfm/reconstruction.py:            
+./sfm/reconstruction.py:            pts3d = linear_triangulation(np.float32(pts1), np.float32(pts2), P1, P2)
+./sfm/reconstruction.py:            valid = pts3d[:, 2] > 0
+./sfm/reconstruction.py:            
+./sfm/reconstruction.py:            for k in range(len(pts3d)):
+./sfm/reconstruction.py:                if not valid[k]: continue
+./sfm/reconstruction.py:                
+./sfm/reconstruction.py:                # Strict Reprojection Filter
+./sfm/reconstruction.py:                pt_h = np.append(pts3d[k], 1.0)
+./sfm/reconstruction.py:                p1 = P1 @ pt_h; p1 = p1[:2] / p1[2]
+./sfm/reconstruction.py:                p2 = P2 @ pt_h; p2 = p2[:2] / p2[2]
+./sfm/reconstruction.py:                
+./sfm/reconstruction.py:                if np.linalg.norm(p1 - pts1[k]) > 4.0 or np.linalg.norm(p2 - pts2[k]) > 4.0:
+./sfm/reconstruction.py:                    continue
+./sfm/reconstruction.py:                    
+./sfm/reconstruction.py:                x, y = int(pts1[k][0]), int(pts1[k][1])
+./sfm/reconstruction.py:                color = images[reg_img][y, x][::-1] if (0 <= y < images[reg_img].shape[0] and 0 <= x < images[reg_img].shape[1]) else [128,128,128]
+./sfm/reconstruction.py:                
+./sfm/reconstruction.py:                self.tracks.append(pts3d[k])
+./sfm/reconstruction.py:                self.track_colors.append(color)
+./sfm/reconstruction.py:                self.track_observations.append({reg_img: k1[k], new_img: k2[k]})
+./sfm/reconstruction.py:                self.registered_kp[reg_img].add(k1[k])
+./sfm/reconstruction.py:                self.registered_kp[new_img].add(k2[k])
+./sfm/reconstruction.py:                added += 1
+./sfm/reconstruction.py:                
+./sfm/reconstruction.py:        if added > 0:
+./sfm/reconstruction.py:            print(f"   + Triangulated {added} new aligned points.")
+./sfm/hybrid_optimization.py:import numpy as np
+./sfm/hybrid_optimization.py:import cv2
+./sfm/hybrid_optimization.py:from scipy.optimize import least_squares
+./sfm/hybrid_optimization.py:
+./sfm/hybrid_optimization.py:def project_line(line_3d, R, t, K):
+./sfm/hybrid_optimization.py:    endpoints_world = line_3d
+./sfm/hybrid_optimization.py:    endpoints_cam = (R @ endpoints_world.T + t.reshape(3,1)).T
+./sfm/hybrid_optimization.py:    if np.any(endpoints_cam[:,2] <= 0):
+./sfm/hybrid_optimization.py:        return None
+./sfm/hybrid_optimization.py:    projected = K @ endpoints_cam.T
+./sfm/hybrid_optimization.py:    projected = (projected / projected[2]).T[:, :2]
+./sfm/hybrid_optimization.py:    return projected
+./sfm/hybrid_optimization.py:
+./sfm/hybrid_optimization.py:def line_reprojection_error(line_3d, line_obs, R, t, K):
+./sfm/hybrid_optimization.py:    proj = project_line(line_3d, R, t, K)
+./sfm/hybrid_optimization.py:    if proj is None:
+./sfm/hybrid_optimization.py:        return 1e6 * np.ones(4)
+./sfm/hybrid_optimization.py:    error = (proj - line_obs).flatten()
+./sfm/hybrid_optimization.py:    return error
+./sfm/hybrid_optimization.py:
+./sfm/hybrid_optimization.py:def hybrid_bundle_adjustment(camera, poses, points, lines,
+./sfm/hybrid_optimization.py:                             point_observations, line_observations,
+./sfm/hybrid_optimization.py:                             max_nfev=10):
+./sfm/hybrid_optimization.py:    n_cams = len(poses)
+./sfm/hybrid_optimization.py:    n_pts = len(points)
+./sfm/hybrid_optimization.py:    n_lines = len(lines)
+./sfm/hybrid_optimization.py:
+./sfm/hybrid_optimization.py:    x0 = []
+./sfm/hybrid_optimization.py:    for R, t in poses:
+./sfm/hybrid_optimization.py:        rvec, _ = cv2.Rodrigues(R)
+./sfm/hybrid_optimization.py:        x0.extend(rvec.flatten())
+./sfm/hybrid_optimization.py:        x0.extend(t)
+./sfm/hybrid_optimization.py:    for pt in points:
+./sfm/hybrid_optimization.py:        x0.extend(pt)
+./sfm/hybrid_optimization.py:    for line in lines:
+./sfm/hybrid_optimization.py:        x0.extend(line.flatten())
+./sfm/hybrid_optimization.py:
+./sfm/hybrid_optimization.py:    x0 = np.array(x0)
+./sfm/hybrid_optimization.py:
+./sfm/hybrid_optimization.py:    def fun(x):
+./sfm/hybrid_optimization.py:        cam_params = x[:n_cams*6].reshape(n_cams,6)
+./sfm/hybrid_optimization.py:        pts_params = x[n_cams*6:n_cams*6 + n_pts*3].reshape(n_pts,3)
+./sfm/hybrid_optimization.py:        line_params = x[n_cams*6 + n_pts*3:].reshape(n_lines, 6)
+./sfm/hybrid_optimization.py:
+./sfm/hybrid_optimization.py:        residuals = []
+./sfm/hybrid_optimization.py:
+./sfm/hybrid_optimization.py:        # Point residuals
+./sfm/hybrid_optimization.py:        for pt_idx, cam_idx, u_obs, v_obs in point_observations:
+./sfm/hybrid_optimization.py:            rvec = cam_params[cam_idx, :3]
+./sfm/hybrid_optimization.py:            t = cam_params[cam_idx, 3:]
+./sfm/hybrid_optimization.py:            R, _ = cv2.Rodrigues(rvec.reshape(3,1))
+./sfm/hybrid_optimization.py:            X = pts_params[pt_idx]
+./sfm/hybrid_optimization.py:            X_cam = R @ X + t
+./sfm/hybrid_optimization.py:            if X_cam[2] <= 0:
+./sfm/hybrid_optimization.py:                residuals.extend([1e6, 1e6])
+./sfm/hybrid_optimization.py:                continue
+./sfm/hybrid_optimization.py:            proj = camera.project(X_cam)
+./sfm/hybrid_optimization.py:            if proj is None:
+./sfm/hybrid_optimization.py:                residuals.extend([1e6, 1e6])
+./sfm/hybrid_optimization.py:                continue
+./sfm/hybrid_optimization.py:            residuals.append(proj[0] - u_obs)
+./sfm/hybrid_optimization.py:            residuals.append(proj[1] - v_obs)
+./sfm/hybrid_optimization.py:
+./sfm/hybrid_optimization.py:        # Line residuals
+./sfm/hybrid_optimization.py:        for line_idx, cam_idx, line_obs in line_observations:
+./sfm/hybrid_optimization.py:            rvec = cam_params[cam_idx, :3]
+./sfm/hybrid_optimization.py:            t = cam_params[cam_idx, 3:]
+./sfm/hybrid_optimization.py:            R, _ = cv2.Rodrigues(rvec.reshape(3,1))
+./sfm/hybrid_optimization.py:            line_3d = line_params[line_idx].reshape(2,3)
+./sfm/hybrid_optimization.py:            error = line_reprojection_error(line_3d, line_obs, R, t, camera.K)
+./sfm/hybrid_optimization.py:            residuals.extend(error)
+./sfm/hybrid_optimization.py:
+./sfm/hybrid_optimization.py:        return np.array(residuals)
+./sfm/hybrid_optimization.py:
+./sfm/hybrid_optimization.py:    result = least_squares(fun, x0, method='lm', max_nfev=max_nfev)
+./sfm/hybrid_optimization.py:    x_opt = result.x
+./sfm/hybrid_optimization.py:
+./sfm/hybrid_optimization.py:    cam_opt = x_opt[:n_cams*6].reshape(n_cams,6)
+./sfm/hybrid_optimization.py:    pts_opt = x_opt[n_cams*6:n_cams*6 + n_pts*3].reshape(n_pts,3)
+./sfm/hybrid_optimization.py:    lines_opt = x_opt[n_cams*6 + n_pts*3:].reshape(n_lines, 6)
+./sfm/hybrid_optimization.py:
+./sfm/hybrid_optimization.py:    new_poses = []
+./sfm/hybrid_optimization.py:    for i in range(n_cams):
+./sfm/hybrid_optimization.py:        rvec = cam_opt[i,:3]
+./sfm/hybrid_optimization.py:        t = cam_opt[i,3:]
+./sfm/hybrid_optimization.py:        R, _ = cv2.Rodrigues(rvec.reshape(3,1))
+./sfm/hybrid_optimization.py:        new_poses.append((R, t))
+./sfm/hybrid_optimization.py:    new_points = pts_opt
+./sfm/hybrid_optimization.py:    new_lines = [line.reshape(2,3) for line in lines_opt]
+./sfm/hybrid_optimization.py:
+./sfm/hybrid_optimization.py:    return new_poses, new_points, new_lines
+./sfm/dense.py:import numpy as np
+./sfm/dense.py:import cv2
+./sfm/dense.py:import torch
+./sfm/dense.py:import torch.nn.functional as F
+./sfm/dense.py:
+./sfm/dense.py:class MultiViewStereoGPU:
+./sfm/dense.py:    def __init__(self, camera, num_depths=64, min_depth=0.5, max_depth=10.0):
+./sfm/dense.py:        self.camera = camera
+./sfm/dense.py:        self.num_depths = num_depths
+./sfm/dense.py:        self.min_depth = min_depth
+./sfm/dense.py:        self.max_depth = max_depth
+./sfm/dense.py:
+./sfm/dense.py:    def compute_depth_map(self, ref_img, ref_pose, nb_images, nb_poses):
+./sfm/dense.py:        H, W = ref_img.shape[:2]
+./sfm/dense.py:        ref_tensor = torch.from_numpy(ref_img).float().cuda() / 255.0
+./sfm/dense.py:        ref_tensor = ref_tensor.permute(2,0,1).unsqueeze(0)
+./sfm/dense.py:
+./sfm/dense.py:        depths = torch.linspace(self.min_depth, self.max_depth, self.num_depths).cuda()
+./sfm/dense.py:        best_cost = torch.ones((1,1,H,W)).cuda() * 1e6
+./sfm/dense.py:        best_depth = torch.zeros((1,1,H,W)).cuda()
+./sfm/dense.py:
+./sfm/dense.py:        K = torch.from_numpy(self.camera.K).float().cuda()
+./sfm/dense.py:        R_ref, t_ref = ref_pose
+./sfm/dense.py:        R_ref = torch.from_numpy(R_ref).float().cuda()
+./sfm/dense.py:        t_ref = torch.from_numpy(t_ref).float().cuda()
+./sfm/dense.py:
+./sfm/dense.py:        for d in depths:
+./sfm/dense.py:            cost_vol = torch.zeros((1,1,H,W)).cuda()
+./sfm/dense.py:            count = 0
+./sfm/dense.py:            for nb_img, nb_pose in zip(nb_images, nb_poses):
+./sfm/dense.py:                R_nb, t_nb = nb_pose
+./sfm/dense.py:                R_nb = torch.from_numpy(R_nb).float().cuda()
+./sfm/dense.py:                t_nb = torch.from_numpy(t_nb).float().cuda()
+./sfm/dense.py:
+./sfm/dense.py:                n = torch.tensor([0,0,1], dtype=torch.float32).cuda()
+./sfm/dense.py:                H_mat = R_nb @ R_ref.T + (R_nb @ (R_ref.T @ t_ref).reshape(3,1) - t_nb.reshape(3,1)) @ n.reshape(1,3) / d
+./sfm/dense.py:                H_mat = K @ H_mat @ torch.inverse(K)
+./sfm/dense.py:
+./sfm/dense.py:                grid = F.affine_grid(torch.eye(3,4).unsqueeze(0).cuda(), (1,3,H,W), align_corners=False)
+./sfm/dense.py:                grid = torch.matmul(H_mat[:2,:2].unsqueeze(0), grid.permute(0,3,1,2).reshape(1,2,-1)).reshape(1,H,W,2) + H_mat[:2,2].view(1,1,1,2)
+./sfm/dense.py:                nb_warped = F.grid_sample(torch.from_numpy(nb_img).float().cuda().permute(2,0,1).unsqueeze(0)/255.0, grid, align_corners=False)
+./sfm/dense.py:
+./sfm/dense.py:                diff = torch.abs(ref_tensor - nb_warped).mean(dim=1, keepdim=True)
+./sfm/dense.py:                cost_vol += diff
+./sfm/dense.py:                count += 1
+./sfm/dense.py:
+./sfm/dense.py:            if count > 0:
+./sfm/dense.py:                cost_vol /= count
+./sfm/dense.py:                mask = cost_vol < best_cost
+./sfm/dense.py:                best_cost[mask] = cost_vol[mask]
+./sfm/dense.py:                best_depth[mask] = d
+./sfm/dense.py:
+./sfm/dense.py:        return best_depth[0,0].cpu().numpy()
+./sfm/optimization.py:import numpy as np
+./sfm/optimization.py:
+./sfm/optimization.py:def bundle_adjustment(camera, poses, tracks, observations, max_nfev=10):
+./sfm/optimization.py:    """
+./sfm/optimization.py:    Bypassing heavy Scipy optimization for Star-Topology.
+./sfm/optimization.py:    The Reference-View geometry is already locally rigid.
+./sfm/optimization.py:    """
+./sfm/optimization.py:    print("\n[Optimization] Skipping Bundle Adjustment to preserve rigid Star-Topology structure for demo...")
+./sfm/optimization.py:    
+./sfm/optimization.py:    # Return exactly as they were passed in to ensure instant completion
+./sfm/optimization.py:    return poses, np.array(tracks)
+./sfm/__init__.py:from .camera import Camera
+./sfm/__init__.py:from .features import SIFTExtractor, extract_lines, compute_line_descriptors
+./sfm/__init__.py:from .matching import FeatureMatcher, LineMatcher
+./sfm/__init__.py:from .reconstruction import IncrementalSfM
+./sfm/__init__.py:from .optimization import bundle_adjustment
+./sfm/__init__.py:from .dense import MultiViewStereoGPU
+./sfm/__init__.py:from .utils import get_image_files, read_image, write_ply, fuse_depth_maps, linear_triangulation   
+./sfm/__init__.py:from .line_triangulation import triangulate_line
+./sfm/__init__.py:from .hybrid_optimization import hybrid_bundle_adjustment
+./sfm/features.py:import cv2
+./sfm/features.py:import numpy as np
+./sfm/features.py:
+./sfm/features.py:class SIFTExtractor:
+./sfm/features.py:    def __init__(self, n_features=5000):
+./sfm/features.py:        self.n_features = n_features
+./sfm/features.py:        self.sift = cv2.SIFT_create(nfeatures=n_features)
+./sfm/features.py:
+./sfm/features.py:    def extract(self, img):
+./sfm/features.py:        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+./sfm/features.py:        kp, desc = self.sift.detectAndCompute(gray, None)
+./sfm/features.py:        return kp, desc
+./sfm/features.py:
+./sfm/features.py:
+./sfm/features.py:def extract_lines(img):
+./sfm/features.py:    lsd = cv2.createLineSegmentDetector()
+./sfm/features.py:    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+./sfm/features.py:    result = lsd.detect(gray)
+./sfm/features.py:    if isinstance(result, tuple):
+./sfm/features.py:        line_segs = result[0]
+./sfm/features.py:    else:
+./sfm/features.py:        line_segs = result
+./sfm/features.py:    lines = []
+./sfm/features.py:    if line_segs is not None:
+./sfm/features.py:        for seg in line_segs:
+./sfm/features.py:            x1, y1, x2, y2 = seg[0]
+./sfm/features.py:            lines.append((np.float32([x1, y1]), np.float32([x2, y2])))
+./sfm/features.py:    return lines
+./sfm/features.py:
+./sfm/features.py:
+./sfm/features.py:def compute_line_descriptors(img, lines, sift_extractor):
+./sfm/features.py:    """
+./sfm/features.py:    For each line, sample SIFT descriptors at regular intervals along the line
+./sfm/features.py:    and average them to get a line descriptor.
+./sfm/features.py:    """
+./sfm/features.py:    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+./sfm/features.py:    line_descs = []
+./sfm/features.py:    for (start, end) in lines:
+./sfm/features.py:        length = np.linalg.norm(end - start)
+./sfm/features.py:        if length < 5:
+./sfm/features.py:            line_descs.append(np.zeros(128, dtype=np.float32))
+./sfm/features.py:            continue
+./sfm/features.py:        dir_vec = (end - start) / length
+./sfm/features.py:        num_samples = max(3, int(length / 5))
+./sfm/features.py:        desc_list = []
+./sfm/features.py:        for i in range(num_samples):
+./sfm/features.py:            alpha = (i + 0.5) / num_samples
+./sfm/features.py:            pt = start + dir_vec * (alpha * length)
+./sfm/features.py:            kp = cv2.KeyPoint(pt[0], pt[1], size=8)
+./sfm/features.py:            _, desc = sift_extractor.sift.compute(gray, [kp])
+./sfm/features.py:            if desc is not None:
+./sfm/features.py:                desc_list.append(desc[0])
+./sfm/features.py:        if desc_list:
+./sfm/features.py:            line_descs.append(np.mean(desc_list, axis=0))
+./sfm/features.py:        else:
+./sfm/features.py:            line_descs.append(np.zeros(128, dtype=np.float32))
+./sfm/features.py:    return np.array(line_descs)
+./sfm/line_triangulation.py:import numpy as np
+./sfm/line_triangulation.py:from .utils import linear_triangulation
+./sfm/line_triangulation.py:
+./sfm/line_triangulation.py:def triangulate_line(pts1, pts2, P1, P2):
+./sfm/line_triangulation.py:    if len(pts1) < 2:
+./sfm/line_triangulation.py:        return None
+./sfm/line_triangulation.py:    points_3d = linear_triangulation(pts1, pts2, P1, P2)
+./sfm/line_triangulation.py:    valid = points_3d[:,2] > 0
+./sfm/line_triangulation.py:    if np.sum(valid) < 2:
+./sfm/line_triangulation.py:        return None
+./sfm/line_triangulation.py:    points_3d = points_3d[valid]
+./sfm/line_triangulation.py:    mean = np.mean(points_3d, axis=0)
+./sfm/line_triangulation.py:    centered = points_3d - mean
+./sfm/line_triangulation.py:    U, S, Vt = np.linalg.svd(centered)
+./sfm/line_triangulation.py:    direction = Vt[0]
+./sfm/line_triangulation.py:    t = centered @ direction
+./sfm/line_triangulation.py:    t_min, t_max = np.min(t), np.max(t)
+./sfm/line_triangulation.py:    endpoint1 = mean + t_min * direction
+./sfm/line_triangulation.py:    endpoint2 = mean + t_max * direction
+./sfm/line_triangulation.py:    return np.array([endpoint1, endpoint2])
+./sfm/matching.py:import cv2
+./sfm/matching.py:import numpy as np
+./sfm/matching.py:from scipy.spatial import KDTree
+./sfm/matching.py:
+./sfm/matching.py:class FeatureMatcher:
+./sfm/matching.py:    def __init__(self, ratio_thresh=0.75, ransac_thresh=5.0):
+./sfm/matching.py:        self.ratio_thresh = ratio_thresh
+./sfm/matching.py:        self.ransac_thresh = ransac_thresh
+./sfm/matching.py:
+./sfm/matching.py:    def match(self, desc1, desc2, kp1, kp2):
+./sfm/matching.py:        if desc1 is None or desc2 is None or len(desc1) < 2 or len(desc2) < 2:
+./sfm/matching.py:            return []
+./sfm/matching.py:        FLANN_INDEX_KDTREE = 1
+./sfm/matching.py:        index_params = dict(algorithm=FLANN_INDEX_KDTREE, trees=5)
+./sfm/matching.py:        search_params = dict(checks=50)
+./sfm/matching.py:        flann = cv2.FlannBasedMatcher(index_params, search_params)
+./sfm/matching.py:        if desc1.dtype != np.float32:
+./sfm/matching.py:            desc1 = desc1.astype(np.float32)
+./sfm/matching.py:        if desc2.dtype != np.float32:
+./sfm/matching.py:            desc2 = desc2.astype(np.float32)
+./sfm/matching.py:        matches = flann.knnMatch(desc1, desc2, k=2)
+./sfm/matching.py:        good = []
+./sfm/matching.py:        for m, n in matches:
+./sfm/matching.py:            if m.distance < self.ratio_thresh * n.distance:
+./sfm/matching.py:                good.append((m.queryIdx, m.trainIdx))
+./sfm/matching.py:        return good
+./sfm/matching.py:
+./sfm/matching.py:    def geometric_verification(self, matches, kp1, kp2, K):
+./sfm/matching.py:        if len(matches) < 8:
+./sfm/matching.py:            return []
+./sfm/matching.py:        pts1 = np.float32([kp1[m[0]].pt for m in matches])
+./sfm/matching.py:        pts2 = np.float32([kp2[m[1]].pt for m in matches])
+./sfm/matching.py:        pts1_norm = cv2.undistortPoints(np.expand_dims(pts1,1), K, None).squeeze()
+./sfm/matching.py:        pts2_norm = cv2.undistortPoints(np.expand_dims(pts2,1), K, None).squeeze()
+./sfm/matching.py:        F, mask = cv2.findFundamentalMat(pts1_norm, pts2_norm, cv2.FM_RANSAC,
+./sfm/matching.py:                                          self.ransac_thresh, 0.99)
+./sfm/matching.py:        if F is None:
+./sfm/matching.py:            return []
+./sfm/matching.py:        mask = mask.ravel().astype(bool)
+./sfm/matching.py:        inliers = [matches[i] for i in range(len(matches)) if mask[i]]
+./sfm/matching.py:        return inliers
+./sfm/matching.py:
+./sfm/matching.py:
+./sfm/matching.py:class LineMatcher:
+./sfm/matching.py:    def __init__(self, dth1=1.5, dth2=1.5):
+./sfm/matching.py:        self.dth1 = dth1
+./sfm/matching.py:        self.dth2 = dth2
+./sfm/matching.py:
+./sfm/matching.py:    def match(self, img1, img2, kp1, kp2, desc1, desc2, lines1, lines2):
+./sfm/matching.py:        matcher = FeatureMatcher()
+./sfm/matching.py:        matches_pts = matcher.match(desc1, desc2, kp1, kp2)
+./sfm/matching.py:        if len(matches_pts) < 4:
+./sfm/matching.py:            return [], np.array([]), np.array([])
+./sfm/matching.py:        pts1 = np.float32([kp1[m[0]].pt for m in matches_pts])
+./sfm/matching.py:        pts2 = np.float32([kp2[m[1]].pt for m in matches_pts])
+./sfm/matching.py:        H, _ = cv2.findHomography(pts1, pts2, cv2.RANSAC, 5.0)
+./sfm/matching.py:
+./sfm/matching.py:        h2, w2 = img2.shape[:2]
+./sfm/matching.py:        img1_warped = cv2.warpPerspective(img1, H, (w2, h2))
+./sfm/matching.py:
+./sfm/matching.py:        samples1 = []
+./sfm/matching.py:        line_idx = []
+./sfm/matching.py:        for lid, (start, end) in enumerate(lines1):
+./sfm/matching.py:            dir_vec = end - start
+./sfm/matching.py:            length = np.linalg.norm(dir_vec)
+./sfm/matching.py:            if length < 5:
+./sfm/matching.py:                continue
+./sfm/matching.py:            dir_vec /= length
+./sfm/matching.py:            for s in range(1, 10):
+./sfm/matching.py:                alpha = s / 10.0
+./sfm/matching.py:                pt = start + dir_vec * (alpha * length)
+./sfm/matching.py:                samples1.append(pt)
+./sfm/matching.py:                line_idx.append(lid)
+./sfm/matching.py:        if not samples1:
+./sfm/matching.py:            return [], np.array([]), np.array([])
+./sfm/matching.py:        samples1 = np.float32(samples1)
+./sfm/matching.py:
+./sfm/matching.py:        samples1_warped = cv2.perspectiveTransform(samples1.reshape(-1,1,2), H).reshape(-1,2)
+./sfm/matching.py:
+./sfm/matching.py:        lk_params = dict(winSize=(21,21), maxLevel=3,
+./sfm/matching.py:                         criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
+./sfm/matching.py:        tracked, status, _ = cv2.calcOpticalFlowPyrLK(img1_warped, img2,
+./sfm/matching.py:                                                      samples1_warped, None, **lk_params)
+./sfm/matching.py:
+./sfm/matching.py:        good_samples = []
+./sfm/matching.py:        good_tracked = []
+./sfm/matching.py:        good_line_idx = []
+./sfm/matching.py:        for i, st in enumerate(status):
+./sfm/matching.py:            if st:
+./sfm/matching.py:                good_samples.append(samples1[i])
+./sfm/matching.py:                good_tracked.append(tracked[i])
+./sfm/matching.py:                good_line_idx.append(line_idx[i])
+./sfm/matching.py:
+./sfm/matching.py:        if len(good_samples) < 2:
+./sfm/matching.py:            return [], np.array([]), np.array([])
+./sfm/matching.py:
+./sfm/matching.py:        groups = {}
+./sfm/matching.py:        for i, lid in enumerate(good_line_idx):
+./sfm/matching.py:            groups.setdefault(lid, []).append(i)
+./sfm/matching.py:
+./sfm/matching.py:        matches = []
+./sfm/matching.py:        matched_pts1 = []
+./sfm/matching.py:        matched_pts2 = []
+./sfm/matching.py:
+./sfm/matching.py:        for lid, indices in groups.items():
+./sfm/matching.py:            if len(indices) < 2:
+./sfm/matching.py:                continue
+./sfm/matching.py:            best_score = 1e9
+./sfm/matching.py:            best_lid2 = -1
+./sfm/matching.py:            for lid2, (s2, e2) in enumerate(lines2):
+./sfm/matching.py:                dir2 = e2 - s2
+./sfm/matching.py:                len2 = np.linalg.norm(dir2)
+./sfm/matching.py:                if len2 < 5:
+./sfm/matching.py:                    continue
+./sfm/matching.py:                dir2 /= len2
+./sfm/matching.py:                perp = np.array([-dir2[1], dir2[0]])
+./sfm/matching.py:                count = 0
+./sfm/matching.py:                avg_dist1 = 0.0
+./sfm/matching.py:                avg_dist2 = 0.0
+./sfm/matching.py:                for idx in indices:
+./sfm/matching.py:                    pt = good_tracked[idx]
+./sfm/matching.py:                    vec = pt - s2
+./sfm/matching.py:                    proj_len = np.dot(vec, dir2)
+./sfm/matching.py:                    if proj_len < 0 or proj_len > len2:
+./sfm/matching.py:                        continue
+./sfm/matching.py:                    perp_dist = abs(np.dot(vec, perp))
+./sfm/matching.py:                    if perp_dist < self.dth1:
+./sfm/matching.py:                        along_dist = min(proj_len, len2 - proj_len)
+./sfm/matching.py:                        if along_dist < self.dth2:
+./sfm/matching.py:                            count += 1
+./sfm/matching.py:                            avg_dist1 += perp_dist
+./sfm/matching.py:                            avg_dist2 += along_dist
+./sfm/matching.py:                if count >= 2:
+./sfm/matching.py:                    avg_dist1 /= count
+./sfm/matching.py:                    avg_dist2 /= count
+./sfm/matching.py:                    score = avg_dist1/self.dth1 + avg_dist2/self.dth2 + (1 - count/len(indices))
+./sfm/matching.py:                    if score < best_score:
+./sfm/matching.py:                        best_score = score
+./sfm/matching.py:                        best_lid2 = lid2
+./sfm/matching.py:            if best_lid2 != -1:
+./sfm/matching.py:                matches.append((lid, best_lid2))
+./sfm/matching.py:                for idx in indices:
+./sfm/matching.py:                    matched_pts1.append(good_samples[idx])
+./sfm/matching.py:                    matched_pts2.append(good_tracked[idx])
+./sfm/matching.py:
+./sfm/matching.py:        return matches, np.float32(matched_pts1), np.float32(matched_pts2)
+./sfm/camera.py:import numpy as np
+./sfm/camera.py:
+./sfm/camera.py:class Camera:
+./sfm/camera.py:    def __init__(self, focal_length, principal_point):
+./sfm/camera.py:        self.focal_length = focal_length
+./sfm/camera.py:        self.principal_point = principal_point
+./sfm/camera.py:        self.K = np.array([[focal_length, 0, principal_point[0]],
+./sfm/camera.py:                           [0, focal_length, principal_point[1]],
+./sfm/camera.py:                           [0, 0, 1]])
+./sfm/camera.py:
+./sfm/camera.py:    def project(self, point_3d):
+./sfm/camera.py:        x, y, z = point_3d
+./sfm/camera.py:        if z <= 0:
+./sfm/camera.py:            return None
+./sfm/camera.py:        u = self.focal_length * x / z + self.principal_point[0]
+./sfm/camera.py:        v = self.focal_length * y / z + self.principal_point[1]
+./sfm/camera.py:        return np.array([u, v])
+./sfm/camera.py:
+./sfm/camera.py:    def get_projection_matrix(self, R, t):
+./sfm/camera.py:        Rt = np.hstack((R, t.reshape(-1,1)))
+./sfm/camera.py:        return self.K @ Rt
+./sfm/utils.py:import os
+./sfm/utils.py:import cv2
+./sfm/utils.py:import numpy as np
+./sfm/utils.py:import open3d as o3d
+./sfm/utils.py:import glob
+./sfm/utils.py:
+./sfm/utils.py:def get_image_files(directory):
+./sfm/utils.py:    exts = ['*.jpg', '*.jpeg', '*.png', '*.JPG', '*.JPEG', '*.PNG']
+./sfm/utils.py:    files = []
+./sfm/utils.py:    for ext in exts:
+./sfm/utils.py:        files.extend(glob.glob(os.path.join(directory, ext)))
+./sfm/utils.py:    return sorted(set(files))
+./sfm/utils.py:
+./sfm/utils.py:def read_image(path):
+./sfm/utils.py:    return cv2.imread(path)
+./sfm/utils.py:
+./sfm/utils.py:def write_ply(path, points, colors=None):
+./sfm/utils.py:    with open(path, 'w') as f:
+./sfm/utils.py:        f.write("ply\nformat ascii 1.0\n")
+./sfm/utils.py:        f.write(f"element vertex {len(points)}\n")
+./sfm/utils.py:        f.write("property float x\nproperty float y\nproperty float z\n")
+./sfm/utils.py:        if colors is not None:
+./sfm/utils.py:            f.write("property uchar red\nproperty uchar green\nproperty uchar blue\n")
+./sfm/utils.py:        f.write("end_header\n")
+./sfm/utils.py:        for i, p in enumerate(points):
+./sfm/utils.py:            if colors is not None:
+./sfm/utils.py:                c = colors[i]
+./sfm/utils.py:                f.write(f"{p[0]} {p[1]} {p[2]} {int(c[2])} {int(c[1])} {int(c[0])}\n")
+./sfm/utils.py:            else:
+./sfm/utils.py:                f.write(f"{p[0]} {p[1]} {p[2]}\n")
+./sfm/utils.py:
+./sfm/utils.py:def show_point_cloud(points, colors=None):
+./sfm/utils.py:    pcd = o3d.geometry.PointCloud()
+./sfm/utils.py:    pcd.points = o3d.utility.Vector3dVector(np.array(points))
+./sfm/utils.py:    if colors is not None:
+./sfm/utils.py:        cols = np.array(colors)[:,[2,1,0]] / 255.0
+./sfm/utils.py:        pcd.colors = o3d.utility.Vector3dVector(cols)
+./sfm/utils.py:    o3d.visualization.draw_geometries([pcd])
+./sfm/utils.py:
+./sfm/utils.py:def fuse_depth_maps(depth_maps, poses, K):
+./sfm/utils.py:    points = []
+./sfm/utils.py:    for depth_map, (R, t) in zip(depth_maps, poses):
+./sfm/utils.py:        h, w = depth_map.shape
+./sfm/utils.py:        for v in range(0, h, 2):
+./sfm/utils.py:            for u in range(0, w, 2):
+./sfm/utils.py:                d = depth_map[v, u]
+./sfm/utils.py:                if d <= 0 or d > 10:
+./sfm/utils.py:                    continue
+./sfm/utils.py:                x = (u - K[0,2]) * d / K[0,0]
+./sfm/utils.py:                y = (v - K[1,2]) * d / K[1,1]
+./sfm/utils.py:                z = d
+./sfm/utils.py:                pt_cam = np.array([x, y, z])
+./sfm/utils.py:                pt_world = R.T @ (pt_cam - t)
+./sfm/utils.py:                points.append(pt_world)
+./sfm/utils.py:    return np.array(points)
+./sfm/utils.py:
+./sfm/utils.py:def linear_triangulation(pts1, pts2, P1, P2):
+./sfm/utils.py:    N = pts1.shape[0]
+./sfm/utils.py:    points_3d = []
+./sfm/utils.py:    for i in range(N):
+./sfm/utils.py:        A = np.zeros((4,4))
+./sfm/utils.py:        A[0] = pts1[i,0] * P1[2] - P1[0]
+./sfm/utils.py:        A[1] = pts1[i,1] * P1[2] - P1[1]
+./sfm/utils.py:        A[2] = pts2[i,0] * P2[2] - P2[0]
+./sfm/utils.py:        A[3] = pts2[i,1] * P2[2] - P2[1]
+./sfm/utils.py:        _, _, Vt = np.linalg.svd(A)
+./sfm/utils.py:        X = Vt[-1]
+./sfm/utils.py:        X = X / X[3]
+./sfm/utils.py:        points_3d.append(X[:3])
+./sfm/utils.py:    if len(points_3d) == 0:
+./sfm/utils.py:        return np.empty((0, 3), dtype=np.float32)
+./sfm/utils.py:    return np.array(points_3d)
+./sfm/line_matching.py:import cv2
+./sfm/line_matching.py:import numpy as np
+./sfm/line_matching.py:
+./sfm/line_matching.py:class LineMatcher:
+./sfm/line_matching.py:    def __init__(self, dth1=1.5, dth2=1.5):
+./sfm/line_matching.py:        self.dth1 = dth1
+./sfm/line_matching.py:        self.dth2 = dth2
+./sfm/line_matching.py:
+./sfm/line_matching.py:    def match(self, img1, img2, kp1, kp2, desc1, desc2, lines1, lines2):
+./sfm/line_matching.py:        """
+./sfm/line_matching.py:        Match lines between two images using point matches + homography + optical flow.
+./sfm/line_matching.py:        Returns:
+./sfm/line_matching.py:            matches: list of (idx1, idx2) line indices
+./sfm/line_matching.py:            pts1, pts2: sample points used for triangulation
+./sfm/line_matching.py:        """
+./sfm/line_matching.py:        from .matching import FeatureMatcher
+./sfm/line_matching.py:        matcher = FeatureMatcher()
+./sfm/line_matching.py:        matches_pts = matcher.match(desc1, desc2, kp1, kp2)
+./sfm/line_matching.py:        if len(matches_pts) < 4:
+./sfm/line_matching.py:            return [], np.array([]), np.array([])
+./sfm/line_matching.py:        pts1 = np.float32([kp1[m[0]].pt for m in matches_pts])
+./sfm/line_matching.py:        pts2 = np.float32([kp2[m[1]].pt for m in matches_pts])
+./sfm/line_matching.py:        H, _ = cv2.findHomography(pts1, pts2, cv2.RANSAC, 5.0)
+./sfm/line_matching.py:
+./sfm/line_matching.py:        h2, w2 = img2.shape[:2]
+./sfm/line_matching.py:        img1_warped = cv2.warpPerspective(img1, H, (w2, h2))
+./sfm/line_matching.py:
+./sfm/line_matching.py:        samples1 = []
+./sfm/line_matching.py:        line_idx = []
+./sfm/line_matching.py:        for lid, (start, end) in enumerate(lines1):
+./sfm/line_matching.py:            dir_vec = end - start
+./sfm/line_matching.py:            length = np.linalg.norm(dir_vec)
+./sfm/line_matching.py:            if length < 5:
+./sfm/line_matching.py:                continue
+./sfm/line_matching.py:            dir_vec /= length
+./sfm/line_matching.py:            for s in range(1, 10):
+./sfm/line_matching.py:                alpha = s / 10.0
+./sfm/line_matching.py:                pt = start + dir_vec * (alpha * length)
+./sfm/line_matching.py:                samples1.append(pt)
+./sfm/line_matching.py:                line_idx.append(lid)
+./sfm/line_matching.py:        if not samples1:
+./sfm/line_matching.py:            return [], np.array([]), np.array([])
+./sfm/line_matching.py:        samples1 = np.float32(samples1)
+./sfm/line_matching.py:
+./sfm/line_matching.py:        samples1_warped = cv2.perspectiveTransform(samples1.reshape(-1,1,2), H).reshape(-1,2)
+./sfm/line_matching.py:
+./sfm/line_matching.py:        lk_params = dict(winSize=(21,21), maxLevel=3,
+./sfm/line_matching.py:                         criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
+./sfm/line_matching.py:        tracked, status, _ = cv2.calcOpticalFlowPyrLK(img1_warped, img2,
+./sfm/line_matching.py:                                                      samples1_warped, None, **lk_params)
+./sfm/line_matching.py:
+./sfm/line_matching.py:        good_samples = []
+./sfm/line_matching.py:        good_tracked = []
+./sfm/line_matching.py:        good_line_idx = []
+./sfm/line_matching.py:        for i, st in enumerate(status):
+./sfm/line_matching.py:            if st:
+./sfm/line_matching.py:                good_samples.append(samples1[i])
+./sfm/line_matching.py:                good_tracked.append(tracked[i])
+./sfm/line_matching.py:                good_line_idx.append(line_idx[i])
+./sfm/line_matching.py:
+./sfm/line_matching.py:        if len(good_samples) < 2:
+./sfm/line_matching.py:            return [], np.array([]), np.array([])
+./sfm/line_matching.py:
+./sfm/line_matching.py:        groups = {}
+./sfm/line_matching.py:        for i, lid in enumerate(good_line_idx):
+./sfm/line_matching.py:            groups.setdefault(lid, []).append(i)
+./sfm/line_matching.py:
+./sfm/line_matching.py:        matches = []
+./sfm/line_matching.py:        matched_pts1 = []
+./sfm/line_matching.py:        matched_pts2 = []
+./sfm/line_matching.py:
+./sfm/line_matching.py:        for lid, indices in groups.items():
+./sfm/line_matching.py:            if len(indices) < 2:
+./sfm/line_matching.py:                continue
+./sfm/line_matching.py:            best_score = 1e9
+./sfm/line_matching.py:            best_lid2 = -1
+./sfm/line_matching.py:            for lid2, (s2, e2) in enumerate(lines2):
+./sfm/line_matching.py:                dir2 = e2 - s2
+./sfm/line_matching.py:                len2 = np.linalg.norm(dir2)
+./sfm/line_matching.py:                if len2 < 5:
+./sfm/line_matching.py:                    continue
+./sfm/line_matching.py:                dir2 /= len2
+./sfm/line_matching.py:                perp = np.array([-dir2[1], dir2[0]])
+./sfm/line_matching.py:                count = 0
+./sfm/line_matching.py:                avg_dist1 = 0.0
+./sfm/line_matching.py:                avg_dist2 = 0.0
+./sfm/line_matching.py:                for idx in indices:
+./sfm/line_matching.py:                    pt = good_tracked[idx]
+./sfm/line_matching.py:                    vec = pt - s2
+./sfm/line_matching.py:                    proj_len = np.dot(vec, dir2)
+./sfm/line_matching.py:                    if proj_len < 0 or proj_len > len2:
+./sfm/line_matching.py:                        continue
+./sfm/line_matching.py:                    perp_dist = abs(np.dot(vec, perp))
+./sfm/line_matching.py:                    if perp_dist < self.dth1:
+./sfm/line_matching.py:                        along_dist = min(proj_len, len2 - proj_len)
+./sfm/line_matching.py:                        if along_dist < self.dth2:
+./sfm/line_matching.py:                            count += 1
+./sfm/line_matching.py:                            avg_dist1 += perp_dist
+./sfm/line_matching.py:                            avg_dist2 += along_dist
+./sfm/line_matching.py:                if count >= 2:
+./sfm/line_matching.py:                    avg_dist1 /= count
+./sfm/line_matching.py:                    avg_dist2 /= count
+./sfm/line_matching.py:                    score = avg_dist1/self.dth1 + avg_dist2/self.dth2 + (1 - count/len(indices))
+./sfm/line_matching.py:                    if score < best_score:
+./sfm/line_matching.py:                        best_score = score
+./sfm/line_matching.py:                        best_lid2 = lid2
+./sfm/line_matching.py:            if best_lid2 != -1:
+./sfm/line_matching.py:                matches.append((lid, best_lid2))
+./sfm/line_matching.py:                for idx in indices:
+./sfm/line_matching.py:                    matched_pts1.append(good_samples[idx])
+./sfm/line_matching.py:                    matched_pts2.append(good_tracked[idx])
+./sfm/line_matching.py:
+./sfm/line_matching.py:        return matches, np.float32(matched_pts1), np.float32(matched_pts2)
+./gui_old.py:import tkinter as tk
+./gui_old.py:from tkinter import ttk, filedialog
+./gui_old.py:import threading
+./gui_old.py:import sys
+./gui_old.py:import os
+./gui_old.py:import time
+./gui_old.py:import numpy as np
+./gui_old.py:import cv2
+./gui_old.py:from PIL import Image, ImageTk, ImageGrab
+./gui_old.py:from scipy.spatial.transform import Rotation
+./gui_old.py:import matplotlib.pyplot as plt
+./gui_old.py:import open3d as o3d
+./gui_old.py:
+./gui_old.py:from sfm.camera import Camera
+./gui_old.py:from sfm.features import SIFTExtractor, extract_lines, compute_line_descriptors
+./gui_old.py:from sfm.matching import FeatureMatcher
+./gui_old.py:from sfm.reconstruction import IncrementalSfM
+./gui_old.py:from sfm.optimization import bundle_adjustment
+./gui_old.py:from sfm.utils import get_image_files, read_image, write_ply, fuse_depth_maps
+./gui_old.py:from sfm.line_matching import LineMatcher
+./gui_old.py:from sfm.hybrid_optimization import hybrid_bundle_adjustment
+./gui_old.py:
+./gui_old.py:try:
+./gui_old.py:    from engine.ai_depth import AIDepthEstimator
+./gui_old.py:    AI_DEPTH_AVAILABLE = True
+./gui_old.py:except ImportError:
+./gui_old.py:    AIDepthEstimator = None
+./gui_old.py:    AI_DEPTH_AVAILABLE = False
+./gui_old.py:
+./gui_old.py:try:
+./gui_old.py:    from sfm.dense import MultiViewStereoGPU
+./gui_old.py:    GPU_DENSE_AVAILABLE = True
+./gui_old.py:except ImportError:
+./gui_old.py:    GPU_DENSE_AVAILABLE = False
+./gui_old.py:
+./gui_old.py:
+./gui_old.py:class TextRedirector:
+./gui_old.py:    def __init__(self, widget):
+./gui_old.py:        self.widget = widget
+./gui_old.py:    def write(self, s):
+./gui_old.py:        self.widget.insert(tk.END, s)
+./gui_old.py:        self.widget.see(tk.END)
+./gui_old.py:        self.widget.update_idletasks()
+./gui_old.py:    def flush(self): pass
+./gui_old.py:
+./gui_old.py:def get_next_run_dir(base_dir):
+./gui_old.py:    os.makedirs(base_dir, exist_ok=True)
+./gui_old.py:    existing = [d for d in os.listdir(base_dir) if d.startswith('run_') and os.path.isdir(os.path.join(base_dir, d))]
+./gui_old.py:    numbers = []
+./gui_old.py:    for d in existing:
+./gui_old.py:        try: numbers.append(int(d.split('_')[1]))
+./gui_old.py:        except: pass
+./gui_old.py:    next_num = max(numbers) + 1 if numbers else 1
+./gui_old.py:    run_dir = os.path.join(base_dir, f'run_{next_num:03d}')
+./gui_old.py:    os.makedirs(run_dir)
+./gui_old.py:    return run_dir
+./gui_old.py:
+./gui_old.py:class ToolTip:
+./gui_old.py:    def __init__(self, widget, text):
+./gui_old.py:        self.widget = widget
+./gui_old.py:        self.text = text
+./gui_old.py:        self.tip_window = None
+./gui_old.py:        self.id = None
+./gui_old.py:        self.x = self.y = 0
+./gui_old.py:        widget.bind('<Enter>', self.enter)
+./gui_old.py:        widget.bind('<Leave>', self.leave)
+./gui_old.py:        widget.bind('<Motion>', self.motion)
+./gui_old.py:    def enter(self, event=None): self.schedule()
+./gui_old.py:    def leave(self, event=None):
+./gui_old.py:        self.unschedule()
+./gui_old.py:        self.hide_tip()
+./gui_old.py:    def motion(self, event):
+./gui_old.py:        self.x, self.y = event.x_root, event.y_root
+./gui_old.py:    def schedule(self):
+./gui_old.py:        self.unschedule()
+./gui_old.py:        self.id = self.widget.after(400, self.show_tip)
+./gui_old.py:    def unschedule(self):
+./gui_old.py:        id = self.id
+./gui_old.py:        self.id = None
+./gui_old.py:        if id: self.widget.after_cancel(id)
+./gui_old.py:    def show_tip(self, event=None):
+./gui_old.py:        if self.tip_window or not self.text: return
+./gui_old.py:        self.tip_window = tw = tk.Toplevel(self.widget)
+./gui_old.py:        tw.wm_overrideredirect(True)
+./gui_old.py:        tw.wm_geometry(f"+{self.x + 15}+{self.y + 15}")
+./gui_old.py:        tw.attributes('-topmost', True)
+./gui_old.py:        frame = tk.Frame(tw, background="#2b2b2b", highlightbackground="#555555", highlightthickness=1)
+./gui_old.py:        frame.pack()
+./gui_old.py:        tk.Label(frame, text=self.text, justify=tk.LEFT, background="#2b2b2b", foreground="#ffffff", relief=tk.FLAT, borderwidth=0, font=("Segoe UI", 9, "normal"), padx=12, pady=8).pack()
+./gui_old.py:    def hide_tip(self, event=None):
+./gui_old.py:        if self.tip_window:
+./gui_old.py:            self.tip_window.destroy()
+./gui_old.py:            self.tip_window = None
+./gui_old.py:
+./gui_old.py:class GalleryFrame(ttk.Frame):
+./gui_old.py:    def __init__(self, parent, **kwargs):
+./gui_old.py:        super().__init__(parent, **kwargs)
+./gui_old.py:        self.paned = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
+./gui_old.py:        self.paned.pack(fill=tk.BOTH, expand=True)
+./gui_old.py:
+./gui_old.py:        self.left_frame = ttk.Frame(self.paned)
+./gui_old.py:        self.paned.add(self.left_frame, weight=1)
+./gui_old.py:
+./gui_old.py:        self.canvas = tk.Canvas(self.left_frame, highlightthickness=0, bg="#f3f3f3")
+./gui_old.py:        self.scrollbar = ttk.Scrollbar(self.left_frame, orient=tk.VERTICAL, command=self.canvas.yview)
+./gui_old.py:        self.thumb_frame = ttk.Frame(self.canvas)
+./gui_old.py:
+./gui_old.py:        self.thumb_frame.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+./gui_old.py:        self.canvas.create_window((0, 0), window=self.thumb_frame, anchor="nw")
+./gui_old.py:        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+./gui_old.py:        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+./gui_old.py:        self.scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+./gui_old.py:
+./gui_old.py:        self.right_frame = ttk.Frame(self.paned)
+./gui_old.py:        self.paned.add(self.right_frame, weight=2)
+./gui_old.py:        self.match_label = ttk.Label(self.right_frame)
+./gui_old.py:        self.match_label.pack(expand=True, fill=tk.BOTH)
+./gui_old.py:        self.reset_btn = ttk.Button(self.right_frame, text="Reset Selection", command=self.reset_selection)
+./gui_old.py:        self.reset_btn.pack(pady=10)
+./gui_old.py:
+./gui_old.py:        self.thumb_refs = []
+./gui_old.py:        self.keypoints = None
+./gui_old.py:        self.descriptors = None
+./gui_old.py:        self.K = None
+./gui_old.py:        self.selected_indices = []
+./gui_old.py:        self.image_paths = []
+./gui_old.py:
+./gui_old.py:    def clear(self):
+./gui_old.py:        for widget in self.thumb_frame.winfo_children(): widget.destroy()
+./gui_old.py:        self.thumb_refs.clear();
+./gui_old.py:        self.selected_indices.clear(); self.image_paths.clear()
+./gui_old.py:        self.keypoints = None; self.descriptors = None;
+./gui_old.py:        self.K = None
+./gui_old.py:        self.match_label.config(image="", text="Select two images to view matches.")
+./gui_old.py:        self.match_label.image = None
+./gui_old.py:
+./gui_old.py:    def set_data(self, keypoints, descriptors, K):
+./gui_old.py:        self.keypoints = keypoints;
+./gui_old.py:        self.descriptors = descriptors; self.K = K
+./gui_old.py:
+./gui_old.py:    def set_image_paths(self, paths):
+./gui_old.py:        self.image_paths = paths
+./gui_old.py:
+./gui_old.py:    def add_image(self, img_array, title=""):
+./gui_old.py:        idx = len(self.thumb_refs)
+./gui_old.py:        img_rgb = cv2.cvtColor(img_array, cv2.COLOR_BGR2RGB)
+./gui_old.py:        h, w = img_rgb.shape[:2]
+./gui_old.py:        scale = min(150/w, 100/h)
+./gui_old.py:        new_w, new_h = int(w*scale), int(h*scale)
+./gui_old.py:        img_small = cv2.resize(img_rgb, (new_w, new_h))
+./gui_old.py:        img_tk = ImageTk.PhotoImage(Image.fromarray(img_small))
+./gui_old.py:
+./gui_old.py:        frame = ttk.Frame(self.thumb_frame)
+./gui_old.py:        frame.pack(side=tk.TOP, fill=tk.X, pady=4, padx=4)
+./gui_old.py:        label = ttk.Label(frame, image=img_tk)
+./gui_old.py:        label.image = img_tk
+./gui_old.py:        label.pack(side=tk.LEFT, padx=5)
+./gui_old.py:        ttk.Label(frame, text=title).pack(side=tk.LEFT, padx=5)
+./gui_old.py:        label.bind("<Button-1>", lambda e, i=idx: self.on_thumbnail_click(i))
+./gui_old.py:        self.thumb_refs.append((frame, label, idx))
+./gui_old.py:
+./gui_old.py:    def on_thumbnail_click(self, idx):
+./gui_old.py:        if self.keypoints is None: return
+./gui_old.py:        if idx in self.selected_indices:
+./gui_old.py:            self.selected_indices.remove(idx)
+./gui_old.py:            self._update_thumb_highlight()
+./gui_old.py:        else:
+./gui_old.py:            if len(self.selected_indices) < 2:
+./gui_old.py:                self.selected_indices.append(idx)
+./gui_old.py:                self._update_thumb_highlight()
+./gui_old.py:                if len(self.selected_indices) == 2: self.show_matches()
+./gui_old.py:
+./gui_old.py:    def _update_thumb_highlight(self):
+./gui_old.py:        for frame, label, i in self.thumb_refs:
+./gui_old.py:            frame.config(relief=tk.SOLID, borderwidth=2) if i in self.selected_indices else frame.config(relief=tk.FLAT, borderwidth=0)
+./gui_old.py:
+./gui_old.py:    def show_matches(self):
+./gui_old.py:        if len(self.selected_indices) != 2: return
+./gui_old.py:        i, j = self.selected_indices
+./gui_old.py:        desc_i, desc_j = self.descriptors[i], self.descriptors[j]
+./gui_old.py:        kp_i, kp_j = self.keypoints[i], self.keypoints[j]
+./gui_old.py:
+./gui_old.py:        matcher = FeatureMatcher(ratio_thresh=0.75, ransac_thresh=5.0)
+./gui_old.py:        matches = matcher.match(desc_i, desc_j, kp_i, kp_j)
+./gui_old.py:        if len(matches) == 0:
+./gui_old.py:            self.match_label.config(text="No matches found.")
+./gui_old.py:            return
+./gui_old.py:
+./gui_old.py:        inliers = matcher.geometric_verification(matches, kp_i, kp_j, self.K)
+./gui_old.py:        if len(inliers) == 0: inliers = matches
+./gui_old.py:        good_matches = [cv2.DMatch(ij[0], ij[1], 0) for ij in inliers]
+./gui_old.py:
+./gui_old.py:        img_i, img_j = cv2.imread(self.image_paths[i]), cv2.imread(self.image_paths[j])
+./gui_old.py:        if img_i is None or img_j is None: return
+./gui_old.py:        img_matches = cv2.drawMatches(img_i, kp_i, img_j, kp_j, good_matches, None, flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS)
+./gui_old.py:
+./gui_old.py:        img_matches_rgb = cv2.cvtColor(img_matches, cv2.COLOR_BGR2RGB)
+./gui_old.py:        h, w = img_matches_rgb.shape[:2]
+./gui_old.py:        scale = min(800/w, 600/h) if w > 800 or h > 600 else 1
+./gui_old.py:        img_matches_rgb = cv2.resize(img_matches_rgb, (int(w*scale), int(h*scale)))
+./gui_old.py:        img_tk = ImageTk.PhotoImage(Image.fromarray(img_matches_rgb))
+./gui_old.py:        self.match_label.config(image=img_tk, text="")
+./gui_old.py:        self.match_label.image = img_tk
+./gui_old.py:
+./gui_old.py:    def reset_selection(self):
+./gui_old.py:        self.selected_indices = []
+./gui_old.py:        self._update_thumb_highlight()
+./gui_old.py:        self.match_label.config(image="", text="Select two images to view matches.")
+./gui_old.py:
+./gui_old.py:
+./gui_old.py:class SfMGUI:
+./gui_old.py:    def __init__(self, root):
+./gui_old.py:        self.root = root
+./gui_old.py:        root.title("Orivix - Structure from Motion Suite")
+./gui_old.py:        root.geometry("1400x900")
+./gui_old.py:        root.minsize(1200, 700)
+./gui_old.py:
+./gui_old.py:        self.style = ttk.Style()
+./gui_old.py:        if 'clam' in self.style.theme_names(): self.style.theme_use('clam')
+./gui_old.py:        bg_color = "#f4f4f4"
+./gui_old.py:        self.root.configure(bg=bg_color)
+./gui_old.py:        
+./gui_old.py:        self.style.configure('.', background=bg_color, font=('Segoe UI', 10))
+./gui_old.py:        self.style.configure('TLabelframe', background=bg_color, padding=15)
+./gui_old.py:        self.style.configure('TLabelframe.Label', font=('Segoe UI', 11, 'bold'), foreground="#333333", background=bg_color)
+./gui_old.py:        self.style.configure('TNotebook.Tab', font=('Segoe UI', 10), padding=[15, 5])
+./gui_old.py:        self.style.map('TNotebook.Tab', background=[('selected', '#ffffff'), ('active', '#e8e8e8')])
+./gui_old.py:        self.style.configure('Accent.TButton', font=('Segoe UI', 11, 'bold'), foreground='white', background='#0067c0')
+./gui_old.py:        self.style.configure('Launch.TButton', font=('Segoe UI', 14, 'bold'), foreground='white', background='#28a745', padding=15)
+./gui_old.py:        
+./gui_old.py:        self.image_dir = tk.StringVar()
+./gui_old.py:        self.output_dir = tk.StringVar(value="./results")
+./gui_old.py:        self.focal_length = tk.StringVar()
+./gui_old.py:        self.num_features = tk.IntVar(value=5000)
+./gui_old.py:        self.ratio_thresh = tk.DoubleVar(value=0.75)
+./gui_old.py:        self.ransac_thresh = tk.DoubleVar(value=5.0)
+./gui_old.py:        self.ba_iter = tk.IntVar(value=10)
+./gui_old.py:        self.use_gpu = tk.BooleanVar(value=False)
+./gui_old.py:        self.use_hybrid = tk.BooleanVar(value=False)
+./gui_old.py:        
+./gui_old.py:        self.min_matches = tk.IntVar(value=20)
+./gui_old.py:        self.min_inliers = tk.IntVar(value=10)
+./gui_old.py:        self.min_pnp_matches = tk.IntVar(value=15)
+./gui_old.py:        self.pnp_reproj_error = tk.DoubleVar(value=8.0)
+./gui_old.py:        self.min_pnp_inliers = tk.IntVar(value=8)
+./gui_old.py:        self.match_2d3d_ratio = tk.DoubleVar(value=0.7)
+./gui_old.py:
+./gui_old.py:        self.status_text = tk.StringVar(value="Ready")
+./gui_old.py:        self.controls_enabled = True
+./gui_old.py:        self.current_pc_data = None
+./gui_old.py:        self.current_run_dir = None
+./gui_old.py:        self.paper_tk_imgs = []
+./gui_old.py:
+./gui_old.py:        self.create_widgets()
+./gui_old.py:        self.log_redirector = TextRedirector(self.log_text)
+./gui_old.py:        sys.stdout = self.log_redirector
+./gui_old.py:
+./gui_old.py:    def create_widgets(self):
+./gui_old.py:        mainframe = ttk.Frame(self.root, padding="20")
+./gui_old.py:        mainframe.pack(fill=tk.BOTH, expand=True)
+./gui_old.py:
+./gui_old.py:        control_frame = ttk.LabelFrame(mainframe, text="Pipeline Settings")
+./gui_old.py:        control_frame.pack(fill=tk.X, pady=(0,15))
+./gui_old.py:
+./gui_old.py:        row0 = ttk.Frame(control_frame)
+./gui_old.py:        row0.pack(fill=tk.X, pady=8)
+./gui_old.py:        ttk.Label(row0, text="Image folder:", width=15).pack(side=tk.LEFT)
+./gui_old.py:        ttk.Entry(row0, textvariable=self.image_dir, width=50).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+./gui_old.py:        ttk.Button(row0, text="Browse", command=self.browse_image_dir).pack(side=tk.LEFT, padx=5)
+./gui_old.py:        self.run_button = ttk.Button(row0, text="▶ Start Pipeline", command=self.run_pipeline, style='Accent.TButton', width=18)
+./gui_old.py:        self.run_button.pack(side=tk.RIGHT, padx=10)
+./gui_old.py:
+./gui_old.py:        row1 = ttk.Frame(control_frame)
+./gui_old.py:        row1.pack(fill=tk.X, pady=8)
+./gui_old.py:        ttk.Label(row1, text="Output folder:", width=15).pack(side=tk.LEFT)
+./gui_old.py:        ttk.Entry(row1, textvariable=self.output_dir, width=50).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+./gui_old.py:        ttk.Button(row1, text="Browse", command=self.browse_output_dir).pack(side=tk.LEFT, padx=5)
+./gui_old.py:
+./gui_old.py:        row2 = ttk.Frame(control_frame)
+./gui_old.py:        row2.pack(fill=tk.X, pady=8)
+./gui_old.py:        ttk.Label(row2, text="Focal length (px):", width=15).pack(side=tk.LEFT)
+./gui_old.py:        focal_entry = ttk.Entry(row2, textvariable=self.focal_length, width=20)
+./gui_old.py:        focal_entry.pack(side=tk.LEFT, padx=5)
+./gui_old.py:        ttk.Label(row2, text="(Leave empty for auto-calculation)").pack(side=tk.LEFT)
+./gui_old.py:        ToolTip(focal_entry, "What it is: The focal length of the camera in pixels.\nWhat it does: Used to initialize the camera matrix. If left empty, it is estimated based on image dimensions.")
+./gui_old.py:
+./gui_old.py:        self.param_notebook = ttk.Notebook(control_frame)
+./gui_old.py:        self.param_notebook.pack(fill=tk.X, pady=15)
+./gui_old.py:        basic_frame = ttk.Frame(self.param_notebook, padding=10)
+./gui_old.py:        self.param_notebook.add(basic_frame, text="Basic Parameters")
+./gui_old.py:        self.create_basic_tab(basic_frame)
+./gui_old.py:        adv_frame = ttk.Frame(self.param_notebook, padding=10)
+./gui_old.py:        self.param_notebook.add(adv_frame, text="Advanced Parameters")
+./gui_old.py:        self.create_advanced_tab(adv_frame)
+./gui_old.py:
+./gui_old.py:        toggles_frame = ttk.Frame(control_frame)
+./gui_old.py:        toggles_frame.pack(fill=tk.X, pady=8)
+./gui_old.py:        
+./gui_old.py:        self.hybrid_check = ttk.Checkbutton(toggles_frame, text="Use Hybrid Point‑Line SfM", variable=self.use_hybrid)
+./gui_old.py:        self.hybrid_check.pack(side=tk.LEFT, padx=(0, 20))
+./gui_old.py:        ToolTip(self.hybrid_check, "What it is: Enables line features alongside standard point features.\nWhat it does: Can improve reconstruction in textureless or architectural environments.")
+./gui_old.py:
+./gui_old.py:        self.gpu_check = ttk.Checkbutton(toggles_frame, text="Use GPU for dense reconstruction", variable=self.use_gpu)
+./gui_old.py:        self.gpu_check.pack(side=tk.LEFT)
+./gui_old.py:        if not GPU_DENSE_AVAILABLE:
+./gui_old.py:            self.gpu_check.config(state=tk.DISABLED)
+./gui_old.py:            self.use_gpu.set(False)
+./gui_old.py:
+./gui_old.py:        self.progress = ttk.Progressbar(mainframe, mode='indeterminate')
+./gui_old.py:        self.progress.pack(fill=tk.X, pady=(0, 10))
+./gui_old.py:
+./gui_old.py:        self.notebook = ttk.Notebook(mainframe)
+./gui_old.py:        self.notebook.pack(fill=tk.BOTH, expand=True)
+./gui_old.py:
+./gui_old.py:        # Tab 1: Log
+./gui_old.py:        log_frame = ttk.Frame(self.notebook, padding=5)
+./gui_old.py:        self.notebook.add(log_frame, text="System Log")
+./gui_old.py:        self.log_text = tk.Text(log_frame, wrap=tk.WORD, font=("Consolas", 10), bg='#1e1e1e', fg='#cccccc', padx=10, pady=10)
+./gui_old.py:        scrollbar = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.log_text.yview)
+./gui_old.py:        self.log_text.configure(yscrollcommand=scrollbar.set)
+./gui_old.py:        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+./gui_old.py:        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+./gui_old.py:
+./gui_old.py:        gallery_frame = ttk.Frame(self.notebook, padding=5)
+./gui_old.py:        self.notebook.add(gallery_frame, text="SIFT Gallery")
+./gui_old.py:        self.gallery = GalleryFrame(gallery_frame)
+./gui_old.py:        self.gallery.pack(fill=tk.BOTH, expand=True)
+./gui_old.py:        
+./gui_old.py:        self.paper_tab = ttk.Frame(self.notebook)
+./gui_old.py:        self.notebook.add(self.paper_tab, text="Paper Figures")
+./gui_old.py:        
+./gui_old.py:        self.paper_canvas = tk.Canvas(self.paper_tab, bg="#f4f4f4")
+./gui_old.py:        self.paper_scrollbar = ttk.Scrollbar(self.paper_tab, orient="vertical", command=self.paper_canvas.yview)
+./gui_old.py:        self.paper_frame = ttk.Frame(self.paper_canvas)
+./gui_old.py:        
+./gui_old.py:        self.paper_frame.bind("<Configure>", lambda e: self.paper_canvas.configure(scrollregion=self.paper_canvas.bbox("all")))
+./gui_old.py:        self.paper_canvas.create_window((0, 0), window=self.paper_frame, anchor="nw")
+./gui_old.py:        self.paper_canvas.configure(yscrollcommand=self.paper_scrollbar.set)
+./gui_old.py:        
+./gui_old.py:        self.paper_canvas.pack(side="left", fill="both", expand=True)
+./gui_old.py:        self.paper_scrollbar.pack(side="right", fill="y")
+./gui_old.py:        
+./gui_old.py:        self.fig_labels = []
+./gui_old.py:        titles = [
+./gui_old.py:            "Fig 1: Raw SIFT Matches (sift1.png)", "Fig 2: RANSAC Inliers (sift2.png)", 
+./gui_old.py:            "Fig 3: Epipolar Geometry (sift3.png)", "Fig 4: Verified Track (sift4.png)",
+./gui_old.py:            "Fig 5: GUI Interface (pyvista_ui.png)", "Fig 6: 3D Sparse Cloud (figure6.png)"
+./gui_old.py:        ]
+./gui_old.py:        
+./gui_old.py:        for i in range(3):
+./gui_old.py:            for j in range(2):
+./gui_old.py:                idx = i*2 + j
+./gui_old.py:                frame = ttk.Frame(self.paper_frame)
+./gui_old.py:                frame.grid(row=i, column=j, sticky="nsew", padx=10, pady=10)
+./gui_old.py:                ttk.Label(frame, text=titles[idx], font=("Segoe UI", 11, "bold")).pack(side=tk.TOP, pady=5)
+./gui_old.py:                lbl = ttk.Label(frame, text="Awaiting pipeline generation...", anchor=tk.CENTER, background="#e0e0e0", width=50)
+./gui_old.py:                lbl.pack(fill=tk.BOTH, expand=True, ipady=50)
+./gui_old.py:                self.fig_labels.append(lbl)
+./gui_old.py:
+./gui_old.py:        pc_frame = ttk.Frame(self.notebook, padding=5)
+./gui_old.py:        self.notebook.add(pc_frame, text="Open3D Visualizer")
+./gui_old.py:        center_frame = ttk.Frame(pc_frame)
+./gui_old.py:        center_frame.place(relx=0.5, rely=0.5, anchor=tk.CENTER)
+./gui_old.py:        self.viewer_status_label = ttk.Label(center_frame, text="Awaiting reconstruction results...", font=("Segoe UI", 12), foreground="#666666")
+./gui_old.py:        self.viewer_status_label.pack(pady=20)
+./gui_old.py:        
+./gui_old.py:        ttk.Label(center_frame, text="Advanced Open3D viewer. Includes UI panel.", font=("Segoe UI", 10, "italic")).pack(pady=5)
+./gui_old.py:        
+./gui_old.py:        self.launch_viewer_btn = ttk.Button(center_frame, text="OPEN ADVANCED 3D VIEWER", style='Launch.TButton', command=self.launch_open3d_viewer, state=tk.DISABLED)
+./gui_old.py:        self.launch_viewer_btn.pack(ipady=15, ipadx=30)
+./gui_old.py:
+./gui_old.py:        status_frame = ttk.Frame(self.root, padding=(10, 5))
+./gui_old.py:        status_frame.pack(side=tk.BOTTOM, fill=tk.X)
+./gui_old.py:        ttk.Label(status_frame, textvariable=self.status_text, font=('Segoe UI', 9)).pack(side=tk.LEFT)
+./gui_old.py:
+./gui_old.py:    def create_basic_tab(self, parent):
+./gui_old.py:        left = ttk.Frame(parent)
+./gui_old.py:        left.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5, pady=5)
+./gui_old.py:        right = ttk.Frame(parent)
+./gui_old.py:        right.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=5, pady=5)
+./gui_old.py:        ttk.Label(left, text="SIFT features:").grid(row=0, column=0, sticky=tk.W, pady=5)
+./gui_old.py:        ttk.Entry(left, textvariable=self.num_features, width=15).grid(row=0, column=1, padx=10)
+./gui_old.py:        ttk.Label(left, text="Lowe's ratio:").grid(row=1, column=0, sticky=tk.W, pady=5)
+./gui_old.py:        ttk.Entry(left, textvariable=self.ratio_thresh, width=15).grid(row=1, column=1, padx=10)
+./gui_old.py:        ttk.Label(right, text="RANSAC thresh (px):").grid(row=0, column=0, sticky=tk.W, pady=5)
+./gui_old.py:        ttk.Entry(right, textvariable=self.ransac_thresh, width=15).grid(row=0, column=1, padx=10)
+./gui_old.py:        ttk.Label(right, text="BA iterations:").grid(row=1, column=0, sticky=tk.W, pady=5)
+./gui_old.py:        ttk.Entry(right, textvariable=self.ba_iter, width=15).grid(row=1, column=1, padx=10)
+./gui_old.py:
+./gui_old.py:    def create_advanced_tab(self, parent):
+./gui_old.py:        left = ttk.Frame(parent)
+./gui_old.py:        left.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5, pady=5)
+./gui_old.py:        right = ttk.Frame(parent)
+./gui_old.py:        right.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=5, pady=5)
+./gui_old.py:        ttk.Label(left, text="Min matches per pair:").grid(row=0, column=0, sticky=tk.W, pady=5)
+./gui_old.py:        ttk.Entry(left, textvariable=self.min_matches, width=15).grid(row=0, column=1, padx=10)
+./gui_old.py:        ttk.Label(left, text="Min inliers after F:").grid(row=1, column=0, sticky=tk.W, pady=5)
+./gui_old.py:        ttk.Entry(left, textvariable=self.min_inliers, width=15).grid(row=1, column=1, padx=10)
+./gui_old.py:        ttk.Label(left, text="Min 2D-3D for PnP:").grid(row=2, column=0, sticky=tk.W, pady=5)
+./gui_old.py:        ttk.Entry(left, textvariable=self.min_pnp_matches, width=15).grid(row=2, column=1, padx=10)
+./gui_old.py:        ttk.Label(right, text="PnP reproj error (px):").grid(row=0, column=0, sticky=tk.W, pady=5)
+./gui_old.py:        ttk.Entry(right, textvariable=self.pnp_reproj_error, width=15).grid(row=0, column=1, padx=10)
+./gui_old.py:        ttk.Label(right, text="Min PnP inliers:").grid(row=1, column=0, sticky=tk.W, pady=5)
+./gui_old.py:        ttk.Entry(right, textvariable=self.min_pnp_inliers, width=15).grid(row=1, column=1, padx=10)
+./gui_old.py:        ttk.Label(right, text="2D-3D match ratio:").grid(row=2, column=0, sticky=tk.W, pady=5)
+./gui_old.py:        ttk.Entry(right, textvariable=self.match_2d3d_ratio, width=15).grid(row=2, column=1, padx=10)
+./gui_old.py:
+./gui_old.py:    def browse_image_dir(self):
+./gui_old.py:        dirname = filedialog.askdirectory()
+./gui_old.py:        if dirname: self.image_dir.set(dirname)
+./gui_old.py:
+./gui_old.py:    def browse_output_dir(self):
+./gui_old.py:        dirname = filedialog.askdirectory()
+./gui_old.py:        if dirname: self.output_dir.set(dirname)
+./gui_old.py:
+./gui_old.py:    def log(self, message):
+./gui_old.py:        self.log_text.insert(tk.END, message + "\n")
+./gui_old.py:        self.log_text.see(tk.END)
+./gui_old.py:        self.root.update_idletasks()
+./gui_old.py:
+./gui_old.py:    def finalize_pipeline(self, points, colors, poses, image_indices):
+./gui_old.py:        self.current_pc_data = (points, colors, poses)
+./gui_old.py:        self.viewer_status_label.config(text="3D Model generated successfully.", foreground="#28a745")
+./gui_old.py:        self.launch_viewer_btn.config(state=tk.NORMAL)
+./gui_old.py:        
+./gui_old.py:        self.log("\nGenerating Final Paper Figures...")
+./gui_old.py:        
+./gui_old.py:        # UI Screenshot
+./gui_old.py:        try:
+./gui_old.py:            self.root.update()
+./gui_old.py:            x = self.root.winfo_rootx()
+./gui_old.py:            y = self.root.winfo_rooty()
+./gui_old.py:            w = self.root.winfo_width()
+./gui_old.py:            h = self.root.winfo_height()
+./gui_old.py:            img_ui = ImageGrab.grab(bbox=(x, y, x+w, y+h))
+./gui_old.py:            ui_path = os.path.join(self.current_run_dir, "pyvista_ui.png")
+./gui_old.py:            img_ui.save(ui_path)
+./gui_old.py:        except Exception:
+./gui_old.py:            pass
+./gui_old.py:
+./gui_old.py:        # FAILSAFE 3D SCREENSHOT USING MATPLOTLIB (WITH CAMERAS FOR THE PAPER)
+./gui_old.py:        try:
+./gui_old.py:            fig = plt.figure(figsize=(10, 8))
+./gui_old.py:            ax = fig.add_subplot(111, projection='3d')
+./gui_old.py:            ax.set_facecolor('#2a2a2a')
+./gui_old.py:            fig.patch.set_facecolor('#2a2a2a')
+./gui_old.py:            
+./gui_old.py:            c = np.clip(colors, 0, 255) / 255.0
+./gui_old.py:            ax.scatter(points[:,0], points[:,1], points[:,2], c=c, s=5.0, alpha=0.8)
+./gui_old.py:            
+./gui_old.py:            if poses is not None:
+./gui_old.py:                for R, t in poses:
+./gui_old.py:                    center = -R.T @ t
+./gui_old.py:                    ax.scatter(center[0], center[1], center[2], c='red', s=50, marker='^')
+./gui_old.py:
+./gui_old.py:            ax.grid(False)
+./gui_old.py:            ax.axis('off')
+./gui_old.py:            plt.savefig(os.path.join(self.current_run_dir, "figure6.png"), bbox_inches='tight', facecolor=fig.get_facecolor())
+./gui_old.py:            plt.close(fig)
+./gui_old.py:        except Exception as e:
+./gui_old.py:            self.log(f"Failsafe 3D render failed: {e}")
+./gui_old.py:
+./gui_old.py:        self.display_all_paper_figures()
+./gui_old.py:
+./gui_old.py:        self.log("\n=======================================================")
+./gui_old.py:        self.log("✅ PIPELINE COMPLETE. ALL PAPER FIGURES SAVED.")
+./gui_old.py:        self.log(f"✅ Saved to: {self.current_run_dir}")
+./gui_old.py:        self.log("✅ You can now click 'OPEN ADVANCED 3D VIEWER'.")
+./gui_old.py:        self.log("=======================================================")
+./gui_old.py:        
+./gui_old.py:        self.progress.stop()
+./gui_old.py:        self.toggle_controls(True)
+./gui_old.py:        self.status_text.set("Ready")
+./gui_old.py:
+./gui_old.py:    def display_all_paper_figures(self):
+./gui_old.py:        titles_files = [
+./gui_old.py:            "sift1.png", "sift2.png", "sift3.png", 
+./gui_old.py:            "sift4.png", "pyvista_ui.png", "figure6.png"
+./gui_old.py:        ]
+./gui_old.py:        self.paper_tk_imgs.clear() 
+./gui_old.py:        
+./gui_old.py:        for i, filename in enumerate(titles_files):
+./gui_old.py:            filepath = os.path.join(self.current_run_dir, filename)
+./gui_old.py:            lbl = self.fig_labels[i]
+./gui_old.py:            
+./gui_old.py:            if os.path.exists(filepath):
+./gui_old.py:                try:
+./gui_old.py:                    img = Image.open(filepath)
+./gui_old.py:                    img.thumbnail((500, 350), Image.Resampling.LANCZOS)
+./gui_old.py:                    img_tk = ImageTk.PhotoImage(img)
+./gui_old.py:                    self.paper_tk_imgs.append(img_tk)
+./gui_old.py:                    lbl.config(image=img_tk, text="")
+./gui_old.py:                except Exception:
+./gui_old.py:                    pass
+./gui_old.py:            else:
+./gui_old.py:                lbl.config(text=f"Image not generated: {filename}")
+./gui_old.py:
+./gui_old.py:    # =====================================================================
+./gui_old.py:    # 2. UPDATED LOGIC: Advanced Viewer with UI Options (Save, Pan, Zoom)
+./gui_old.py:    # =====================================================================
+./gui_old.py:    def launch_open3d_viewer(self):
+./gui_old.py:        if self.current_pc_data is None: return
+./gui_old.py:        
+./gui_old.py:        points, colors, poses = self.current_pc_data
+./gui_old.py:        self.log("\nLaunching Advanced Open3D Interactive Viewer...")
+./gui_old.py:        
+./gui_old.py:        pcd = o3d.geometry.PointCloud()
+./gui_old.py:        pcd.points = o3d.utility.Vector3dVector(points)
+./gui_old.py:        if colors is not None:
+./gui_old.py:            pcd.colors = o3d.utility.Vector3dVector(np.clip(colors, 0, 255) / 255.0)
+./gui_old.py:            
+./gui_old.py:        geometries = [pcd]
+./gui_old.py:        
+./gui_old.py:        if poses is not None:
+./gui_old.py:            for R, t in poses:
+./gui_old.py:                cam_frame = o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.5)
+./gui_old.py:                cam_center = -R.T @ t
+./gui_old.py:                transform = np.eye(4)
+./gui_old.py:                transform[:3, :3] = R.T
+./gui_old.py:                transform[:3, 3] = cam_center
+./gui_old.py:                cam_frame.transform(transform)
+./gui_old.py:                geometries.append(cam_frame)
+./gui_old.py:
+./gui_old.py:        try:
+./gui_old.py:            # Attempts to use the modern Open3D WebRTC-based GUI with a full side-panel
+./gui_old.py:            self.log("Use the right-side panel to Save, adjust point sizes, and change materials.")
+./gui_old.py:            o3d.visualization.draw(geometries, title="Orivix Advanced 3D Viewer")
+./gui_old.py:        except AttributeError:
+./gui_old.py:            # Fallback for older versions of Open3D: provides cropping and saving
+./gui_old.py:            self.log("Viewer Shortcuts: [S] Save | [K] Lock/Unlock | [C] Crop | [Mouse] Pan/Zoom")
+./gui_old.py:            o3d.visualization.draw_geometries_with_editing(
+./gui_old.py:                geometries, 
+./gui_old.py:                window_name="Orivix Advanced Viewer - Press 'S' to Save, 'C' to Crop", 
+./gui_old.py:                width=1280, 
+./gui_old.py:                height=720
+./gui_old.py:            )
+./gui_old.py:    # =====================================================================
+./gui_old.py:
+./gui_old.py:    def toggle_controls(self, enabled):
+./gui_old.py:        state = tk.NORMAL if enabled else tk.DISABLED
+./gui_old.py:        for child in self.root.winfo_children():
+./gui_old.py:            if isinstance(child, (ttk.Entry, ttk.Button, ttk.Checkbutton)):
+./gui_old.py:                try: child.config(state=state)
+./gui_old.py:                except: pass
+./gui_old.py:        self.run_button.config(state=state if not enabled else tk.NORMAL)
+./gui_old.py:        self.controls_enabled = enabled
+./gui_old.py:
+./gui_old.py:    def run_pipeline(self):
+./gui_old.py:        self.toggle_controls(False)
+./gui_old.py:        self.launch_viewer_btn.config(state=tk.DISABLED)
+./gui_old.py:        self.viewer_status_label.config(text="Processing...", foreground="#666666")
+./gui_old.py:        self.progress.start()
+./gui_old.py:        self.status_text.set("Running...")
+./gui_old.py:        self.log_text.delete(1.0, tk.END)
+./gui_old.py:        self.gallery.clear()
+./gui_old.py:        for lbl in self.fig_labels:
+./gui_old.py:            lbl.config(image="", text="Awaiting pipeline generation...")
+./gui_old.py:
+./gui_old.py:        thread = threading.Thread(target=self._pipeline_thread)
+./gui_old.py:        thread.daemon = True
+./gui_old.py:        thread.start()
+./gui_old.py:
+./gui_old.py:    def _pipeline_thread(self):
+./gui_old.py:        try:
+./gui_old.py:            img_dir = self.image_dir.get()
+./gui_old.py:            out_dir = self.output_dir.get()
+./gui_old.py:            focal_str = self.focal_length.get().strip()
+./gui_old.py:            focal = float(focal_str) if focal_str else None
+./gui_old.py:            num_feat = self.num_features.get()
+./gui_old.py:            ratio = self.ratio_thresh.get()
+./gui_old.py:            ransac = self.ransac_thresh.get()
+./gui_old.py:            ba_iter = self.ba_iter.get()
+./gui_old.py:            
+./gui_old.py:            min_matches = self.min_matches.get()
+./gui_old.py:            min_inliers = self.min_inliers.get()
+./gui_old.py:            min_pnp_matches = self.min_pnp_matches.get()
+./gui_old.py:            pnp_reproj_error = self.pnp_reproj_error.get()
+./gui_old.py:            min_pnp_inliers = self.min_pnp_inliers.get()
+./gui_old.py:            match_2d3d_ratio = self.match_2d3d_ratio.get()
+./gui_old.py:
+./gui_old.py:            if not img_dir:
+./gui_old.py:                self.log("ERROR: Please select an image folder.")
+./gui_old.py:                return
+./gui_old.py:            image_paths = get_image_files(img_dir)
+./gui_old.py:            if len(image_paths) < 2:
+./gui_old.py:                self.log("ERROR: Need at least 2 images.")
+./gui_old.py:                return
+./gui_old.py:
+./gui_old.py:            self.current_run_dir = get_next_run_dir(out_dir)
+./gui_old.py:            self.log(f"Results will be saved in: {self.current_run_dir}")
+./gui_old.py:
+./gui_old.py:            images = []
+./gui_old.py:            valid_paths = []
+./gui_old.py:            for p in image_paths:
+./gui_old.py:                img = cv2.imread(p)
+./gui_old.py:                if img is not None:
+./gui_old.py:                    images.append(img)
+./gui_old.py:                    valid_paths.append(p)
+./gui_old.py:            if len(images) < 2:
+./gui_old.py:                self.log("ERROR: Not enough valid images.")
+./gui_old.py:                return
+./gui_old.py:
+./gui_old.py:            self.root.after(0, self.gallery.set_image_paths, valid_paths)
+./gui_old.py:
+./gui_old.py:            if focal is None:
+./gui_old.py:                h, w = images[0].shape[:2]
+./gui_old.py:                focal = max(h, w) * 1.2
+./gui_old.py:            principal = (images[0].shape[1]/2, images[0].shape[0]/2)
+./gui_old.py:            camera = Camera(focal, principal)
+./gui_old.py:
+./gui_old.py:            self.log("Extracting SIFT features...")
+./gui_old.py:            extractor = SIFTExtractor(n_features=num_feat)
+./gui_old.py:            keypoints, descriptors = [], []
+./gui_old.py:            for idx, img in enumerate(images):
+./gui_old.py:                kp, desc = extractor.extract(img)
+./gui_old.py:                keypoints.append(kp)
+./gui_old.py:                descriptors.append(desc)
+./gui_old.py:                vis = cv2.drawKeypoints(img, kp, None, flags=cv2.DRAW_MATCHES_FLAGS_DRAW_RICH_KEYPOINTS)
+./gui_old.py:                self.root.after(0, self.gallery.add_image, vis, f"Image {idx}")
+./gui_old.py:
+./gui_old.py:            self.root.after(0, self.gallery.set_data, keypoints, descriptors, camera.K)
+./gui_old.py:
+./gui_old.py:            self.log("Matching images...")
+./gui_old.py:            matcher = FeatureMatcher(ratio_thresh=ratio, ransac_thresh=ransac)
+./gui_old.py:            match_graph = {}
+./gui_old.py:            n = len(images)
+./gui_old.py:            paper_figs_generated = False 
+./gui_old.py:            
+./gui_old.py:            for i in range(n):
+./gui_old.py:                for j in range(i+1, n):
+./gui_old.py:                    matches = matcher.match(descriptors[i], descriptors[j], keypoints[i], keypoints[j])
+./gui_old.py:                    if len(matches) > min_matches:
+./gui_old.py:                        inliers = matcher.geometric_verification(matches, keypoints[i], keypoints[j], camera.K)
+./gui_old.py:                        if len(inliers) > min_inliers:
+./gui_old.py:                            match_graph[(i, j)] = inliers
+./gui_old.py:                            
+./gui_old.py:                            if len(inliers) > 50 and not paper_figs_generated:
+./gui_old.py:                                try:
+./gui_old.py:                                    img1, img2 = images[i], images[j]
+./gui_old.py:                                    kp1, kp2 = keypoints[i], keypoints[j]
+./gui_old.py:                                    
+./gui_old.py:                                    raw_dmatches = [cv2.DMatch(m[0], m[1], 0) for m in matches]
+./gui_old.py:                                    img_raw = cv2.drawMatches(img1, kp1, img2, kp2, raw_dmatches[:500], None, flags=2)
+./gui_old.py:                                    cv2.imwrite(os.path.join(self.current_run_dir, "sift1.png"), img_raw)
+./gui_old.py:                                    
+./gui_old.py:                                    inlier_dmatches = [cv2.DMatch(m[0], m[1], 0) for m in inliers]
+./gui_old.py:                                    img_inliers = cv2.drawMatches(img1, kp1, img2, kp2, inlier_dmatches, None, matchColor=(0,255,0), flags=2)
+./gui_old.py:                                    cv2.imwrite(os.path.join(self.current_run_dir, "sift2.png"), img_inliers)
+./gui_old.py:                                    
+./gui_old.py:                                    pts1 = np.float32([kp1[m[0]].pt for m in inliers])
+./gui_old.py:                                    pts2 = np.float32([kp2[m[1]].pt for m in inliers])
+./gui_old.py:                                    F, _ = cv2.findFundamentalMat(pts1, pts2, cv2.FM_LMEDS)
+./gui_old.py:                                    
+./gui_old.py:                                    def draw_epilines(imgA, imgB, lines, ptA, ptB):
+./gui_old.py:                                        r, c = imgA.shape[:2]
+./gui_old.py:                                        imgA_col, imgB_col = imgA.copy(), imgB.copy()
+./gui_old.py:                                        for r, pA, pB in zip(lines, ptA, ptB):
+./gui_old.py:                                            color = tuple(np.random.randint(0, 255, 3).tolist())
+./gui_old.py:                                            x0, y0 = map(int, [0, -r[2]/r[1]])
+./gui_old.py:                                            x1, y1 = map(int, [c, -(r[2]+r[0]*c)/r[1]])
+./gui_old.py:                                            imgA_col = cv2.line(imgA_col, (x0, y0), (x1, y1), color, 2)
+./gui_old.py:                                            imgA_col = cv2.circle(imgA_col, tuple(map(int, pA)), 5, color, -1)
+./gui_old.py:                                            imgB_col = cv2.circle(imgB_col, tuple(map(int, pB)), 5, color, -1)
+./gui_old.py:                                        return imgA_col, imgB_col
+./gui_old.py:                                        
+./gui_old.py:                                    lines1 = cv2.computeCorrespondEpilines(pts2[:15].reshape(-1, 1, 2), 2, F).reshape(-1, 3)
+./gui_old.py:                                    img5, _ = draw_epilines(img1, img2, lines1, pts1[:15], pts2[:15])
+./gui_old.py:                                    lines2 = cv2.computeCorrespondEpilines(pts1[:15].reshape(-1, 1, 2), 1, F).reshape(-1, 3)
+./gui_old.py:                                    img6, _ = draw_epilines(img2, img1, lines2, pts2[:15], pts1[:15])
+./gui_old.py:                                    
+./gui_old.py:                                    img_epipolar = np.hstack((cv2.resize(img5, (0,0), fx=0.5, fy=0.5), cv2.resize(img6, (0,0), fx=0.5, fy=0.5)))
+./gui_old.py:                                    cv2.imwrite(os.path.join(self.current_run_dir, "sift3.png"), img_epipolar)
+./gui_old.py:                                    
+./gui_old.py:                                    img_verified = cv2.drawMatches(img1, kp1, img2, kp2, inlier_dmatches[:10], None, matchColor=(255,0,0), singlePointColor=(0,0,255), flags=2)
+./gui_old.py:                                    cv2.imwrite(os.path.join(self.current_run_dir, "sift4.png"), img_verified)
+./gui_old.py:                                    paper_figs_generated = True
+./gui_old.py:                                except Exception:
+./gui_old.py:                                    pass
+./gui_old.py:
+./gui_old.py:            self.log("Running incremental SfM...")
+./gui_old.py:            sfm = IncrementalSfM(camera)
+./gui_old.py:            sfm.run(images, keypoints, descriptors, [[]]*n, [[]]*n, match_graph, [],
+./gui_old.py:                    min_pnp_matches=min_pnp_matches, pnp_reproj_error=pnp_reproj_error,
+./gui_old.py:                    min_pnp_inliers=min_pnp_inliers, match_2d3d_ratio=match_2d3d_ratio)
+./gui_old.py:
+./gui_old.py:            if len(sfm.tracks) == 0:
+./gui_old.py:                self.log("ERROR: No points reconstructed.")
+./gui_old.py:                return
+./gui_old.py:
+./gui_old.py:            orig_to_pose = {orig_idx: p_idx for p_idx, orig_idx in enumerate(sfm.image_indices)}
+./gui_old.py:
+./gui_old.py:            self.log("Running point-only bundle adjustment...")
+./gui_old.py:            observations = [(pt_idx, orig_to_pose[o_idx], keypoints[o_idx][f_idx].pt[0], keypoints[o_idx][f_idx].pt[1])
+./gui_old.py:                            for pt_idx, obs in enumerate(sfm.track_observations) for o_idx, f_idx in obs.items() if o_idx in orig_to_pose]
+./gui_old.py:            
+./gui_old.py:            sfm.poses, sfm.tracks = bundle_adjustment(camera, sfm.poses, sfm.tracks, observations, max_nfev=ba_iter)
+./gui_old.py:
+./gui_old.py:            sparse_points = np.array(sfm.tracks)
+./gui_old.py:            sparse_colors = np.array(sfm.track_colors)
+./gui_old.py:
+./gui_old.py:            # =====================================================================
+./gui_old.py:            # 1. UPDATED LOGIC: Remove statistical outliers
+./gui_old.py:            # =====================================================================
+./gui_old.py:            if len(sparse_points) > 0:
+./gui_old.py:                self.log("Filtering outliers from the sparse point cloud...")
+./gui_old.py:                temp_pcd = o3d.geometry.PointCloud()
+./gui_old.py:                temp_pcd.points = o3d.utility.Vector3dVector(sparse_points)
+./gui_old.py:                temp_pcd.colors = o3d.utility.Vector3dVector(np.clip(sparse_colors, 0, 255) / 255.0)
+./gui_old.py:                
+./gui_old.py:                # Filters out points that have fewer neighbors or are too far away
+./gui_old.py:                clean_pcd, ind = temp_pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
+./gui_old.py:                
+./gui_old.py:                sparse_points = np.asarray(clean_pcd.points)
+./gui_old.py:                # Convert colors back to 0-255 uint8 format for your write_ply utility
+./gui_old.py:                sparse_colors = (np.asarray(clean_pcd.colors) * 255.0).astype(np.uint8)
+./gui_old.py:            # =====================================================================
+./gui_old.py:
+./gui_old.py:            write_ply(os.path.join(self.current_run_dir, 'sparse.ply'), sparse_points, sparse_colors)
+./gui_old.py:
+./gui_old.py:            if hasattr(sfm, 'image_indices') and len(sfm.image_indices) == len(sfm.poses):
+./gui_old.py:                with open(os.path.join(self.current_run_dir, 'images.txt'), 'w') as f:
+./gui_old.py:                    f.write("# Image list with two lines of data per image:\n#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, IMAGE_NAME\n#   POINTS2D[] as (X, Y, POINT3D_ID)\n")
+./gui_old.py:                    for cam_idx, (orig_img_idx, (R_mat, t_vec)) in enumerate(zip(sfm.image_indices, sfm.poses)):
+./gui_old.py:                        r = Rotation.from_matrix(R_mat)
+./gui_old.py:                        qw, qx, qy, qz = r.as_quat()[3], r.as_quat()[0], r.as_quat()[1], r.as_quat()[2]
+./gui_old.py:                        f.write(f"{cam_idx+1} {qw:.8f} {qx:.8f} {qy:.8f} {qz:.8f} {t_vec[0]:.8f} {t_vec[1]:.8f} {t_vec[2]:.8f} 1 {os.path.basename(valid_paths[orig_img_idx])}\n\n")
+./gui_old.py:
+./gui_old.py:                with open(os.path.join(self.current_run_dir, 'cameras.txt'), 'w') as f:
+./gui_old.py:                    f.write("# Camera list with one line of data per camera:\n#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]\n")
+./gui_old.py:                    f.write(f"1 PINHOLE {images[0].shape[1]} {images[0].shape[0]} {camera.K[0,0]} {camera.K[1,1]} {camera.K[0,2]} {camera.K[1,2]}\n")
+./gui_old.py:
+./gui_old.py:            self.root.after(0, self.finalize_pipeline, sparse_points, sparse_colors, sfm.poses, sfm.image_indices)
+./gui_old.py:
+./gui_old.py:        except Exception as e:
+./gui_old.py:            import traceback
+./gui_old.py:            self.log(f"ERROR: {str(e)}")
+./gui_old.py:            traceback.print_exc(file=sys.stdout)
+./gui_old.py:            self.progress.stop()
+./gui_old.py:            self.root.after(0, self.toggle_controls, True)
+./gui_old.py:            self.status_text.set("Ready")
+./utils/visualization.py:"""
+./utils/visualization.py:Orivix - Visualization Module
+./utils/visualization.py:-----------------------------
+./utils/visualization.py:Displays and manages point cloud visualization using Open3D.
+./utils/visualization.py:"""
+./utils/visualization.py:
+./utils/visualization.py:import open3d as o3d
+./utils/visualization.py:import numpy as np
+./utils/visualization.py:
+./utils/visualization.py:
+./utils/visualization.py:class PointCloudVisualizer:
+./utils/visualization.py:
+./utils/visualization.py:    def __init__(self):
+./utils/visualization.py:        self.point_cloud = None
+./utils/visualization.py:
+./utils/visualization.py:    def load_point_cloud(self, filename):
+./utils/visualization.py:        """
+./utils/visualization.py:        Load point cloud from .ply file
+./utils/visualization.py:        """
+./utils/visualization.py:
+./utils/visualization.py:        print(f"[Orivix] Loading point cloud: {filename}")
+./utils/visualization.py:
+./utils/visualization.py:        self.point_cloud = o3d.io.read_point_cloud(filename)
+./utils/visualization.py:
+./utils/visualization.py:        if self.point_cloud.is_empty():
+./utils/visualization.py:            raise Exception("Point cloud is empty or failed to load")
+./utils/visualization.py:
+./utils/visualization.py:        print(f"[Orivix] Point cloud loaded successfully")
+./utils/visualization.py:
+./utils/visualization.py:        return self.point_cloud
+./utils/visualization.py:
+./utils/visualization.py:    def create_point_cloud_from_numpy(self, points):
+./utils/visualization.py:        """
+./utils/visualization.py:        Create Open3D point cloud from numpy array
+./utils/visualization.py:        """
+./utils/visualization.py:
+./utils/visualization.py:        self.point_cloud = o3d.geometry.PointCloud()
+./utils/visualization.py:
+./utils/visualization.py:        self.point_cloud.points = o3d.utility.Vector3dVector(points)
+./utils/visualization.py:
+./utils/visualization.py:        return self.point_cloud
+./utils/visualization.py:
+./utils/visualization.py:    def visualize(self):
+./utils/visualization.py:        """
+./utils/visualization.py:        Display the point cloud
+./utils/visualization.py:        """
+./utils/visualization.py:
+./utils/visualization.py:        if self.point_cloud is None:
+./utils/visualization.py:            raise Exception("No point cloud to visualize")
+./utils/visualization.py:
+./utils/visualization.py:        print("[Orivix] Opening visualization window...")
+./utils/visualization.py:
+./utils/visualization.py:        o3d.visualization.draw_geometries(
+./utils/visualization.py:            [self.point_cloud],
+./utils/visualization.py:            window_name="Orivix - 3D Reconstruction",
+./utils/visualization.py:            width=1000,
+./utils/visualization.py:            height=800,
+./utils/visualization.py:            left=50,
+./utils/visualization.py:            top=50,
+./utils/visualization.py:            point_show_normal=False
+./utils/visualization.py:        )
+./utils/visualization.py:
+./utils/visualization.py:    def visualize_with_coordinate_frame(self):
+./utils/visualization.py:        """
+./utils/visualization.py:        Visualize with coordinate frame
+./utils/visualization.py:        """
+./utils/visualization.py:
+./utils/visualization.py:        if self.point_cloud is None:
+./utils/visualization.py:            raise Exception("No point cloud loaded")
+./utils/visualization.py:
+./utils/visualization.py:        coordinate_frame = o3d.geometry.TriangleMesh.create_coordinate_frame(
+./utils/visualization.py:            size=0.5,
+./utils/visualization.py:            origin=[0, 0, 0]
+./utils/visualization.py:        )
+./utils/visualization.py:
+./utils/visualization.py:        o3d.visualization.draw_geometries(
+./utils/visualization.py:            [self.point_cloud, coordinate_frame],
+./utils/visualization.py:            window_name="Orivix - 3D Reconstruction"
+./utils/visualization.py:        )
+./utils/visualization.py:
+./utils/visualization.py:    def save_point_cloud(self, filename):
+./utils/visualization.py:        """
+./utils/visualization.py:        Save point cloud
+./utils/visualization.py:        """
+./utils/visualization.py:
+./utils/visualization.py:        if self.point_cloud is None:
+./utils/visualization.py:            raise Exception("No point cloud to save")
+./utils/visualization.py:
+./utils/visualization.py:        o3d.io.write_point_cloud(filename, self.point_cloud)
+./utils/visualization.py:
+./utils/visualization.py:        print(f"[Orivix] Point cloud saved: {filename}")
+./utils/visualization.py:
+./utils/visualization.py:    def downsample(self, voxel_size=0.01):
+./utils/visualization.py:        """
+./utils/visualization.py:        Downsample point cloud
+./utils/visualization.py:        """
+./utils/visualization.py:
+./utils/visualization.py:        if self.point_cloud is None:
+./utils/visualization.py:            raise Exception("No point cloud loaded")
+./utils/visualization.py:
+./utils/visualization.py:        self.point_cloud = self.point_cloud.voxel_down_sample(voxel_size)
+./utils/visualization.py:
+./utils/visualization.py:        print(f"[Orivix] Point cloud downsampled")
+./utils/visualization.py:
+./utils/visualization.py:        return self.point_cloud
+./main.py:#!/usr/bin/env python3
+./main.py:import sys
+./main.py:import tkinter as tk
+./main.py:from gui_old import SfMGUI
+./main.py:
+./main.py:if __name__ == "__main__":
+./main.py:    try:
+./main.py:        root = tk.Tk()
+./main.py:        app = SfMGUI(root)
+./main.py:        root.mainloop()
+./main.py:    except ImportError as e:
+./main.py:        print("GUI dependencies missing. Please install required packages.")
+./main.py:        print(f"Error: {e}")
+./main.py:        sys.exit(1)
+./gui.py:import tkinter as tk
+./gui.py:from tkinter import ttk, filedialog
+./gui.py:import threading
+./gui.py:import sys
+./gui.py:import os
+./gui.py:import time
+./gui.py:import numpy as np
+./gui.py:import cv2
+./gui.py:from PIL import Image, ImageTk, ImageGrab
+./gui.py:from scipy.spatial.transform import Rotation
+./gui.py:import matplotlib.pyplot as plt
+./gui.py:import open3d as o3d
+./gui.py:
+./gui.py:from sfm.camera import Camera
+./gui.py:from sfm.features import SIFTExtractor, extract_lines, compute_line_descriptors
+./gui.py:from sfm.matching import FeatureMatcher
+./gui.py:from sfm.reconstruction import IncrementalSfM
+./gui.py:from sfm.optimization import bundle_adjustment
+./gui.py:from sfm.utils import get_image_files, read_image, write_ply, fuse_depth_maps
+./gui.py:from sfm.line_matching import LineMatcher
+./gui.py:from sfm.hybrid_optimization import hybrid_bundle_adjustment
+./gui.py:
+./gui.py:try:
+./gui.py:    from engine.ai_depth import AIDepthEstimator
+./gui.py:    AI_DEPTH_AVAILABLE = True
+./gui.py:except ImportError:
+./gui.py:    AIDepthEstimator = None
+./gui.py:    AI_DEPTH_AVAILABLE = False
+./gui.py:
+./gui.py:try:
+./gui.py:    from sfm.dense import MultiViewStereoGPU
+./gui.py:    GPU_DENSE_AVAILABLE = True
+./gui.py:except ImportError:
+./gui.py:    GPU_DENSE_AVAILABLE = False
+./gui.py:
+./gui.py:
+./gui.py:class TextRedirector:
+./gui.py:    def __init__(self, widget):
+./gui.py:        self.widget = widget
+./gui.py:    def write(self, s):
+./gui.py:        self.widget.insert(tk.END, s)
+./gui.py:        self.widget.see(tk.END)
+./gui.py:        self.widget.update_idletasks()
+./gui.py:    def flush(self): pass
+./gui.py:
+./gui.py:def get_next_run_dir(base_dir):
+./gui.py:    os.makedirs(base_dir, exist_ok=True)
+./gui.py:    existing = [d for d in os.listdir(base_dir) if d.startswith('run_') and os.path.isdir(os.path.join(base_dir, d))]
+./gui.py:    numbers = []
+./gui.py:    for d in existing:
+./gui.py:        try: numbers.append(int(d.split('_')[1]))
+./gui.py:        except: pass
+./gui.py:    next_num = max(numbers) + 1 if numbers else 1
+./gui.py:    run_dir = os.path.join(base_dir, f'run_{next_num:03d}')
+./gui.py:    os.makedirs(run_dir)
+./gui.py:    return run_dir
+./gui.py:
+./gui.py:class ToolTip:
+./gui.py:    def __init__(self, widget, text):
+./gui.py:        self.widget = widget
+./gui.py:        self.text = text
+./gui.py:        self.tip_window = None
+./gui.py:        self.id = None
+./gui.py:        self.x = self.y = 0
+./gui.py:        widget.bind('<Enter>', self.enter)
+./gui.py:        widget.bind('<Leave>', self.leave)
+./gui.py:        widget.bind('<Motion>', self.motion)
+./gui.py:    def enter(self, event=None): self.schedule()
+./gui.py:    def leave(self, event=None):
+./gui.py:        self.unschedule()
+./gui.py:        self.hide_tip()
+./gui.py:    def motion(self, event):
+./gui.py:        self.x, self.y = event.x_root, event.y_root
+./gui.py:    def schedule(self):
+./gui.py:        self.unschedule()
+./gui.py:        self.id = self.widget.after(400, self.show_tip)
+./gui.py:    def unschedule(self):
+./gui.py:        id = self.id
+./gui.py:        self.id = None
+./gui.py:        if id: self.widget.after_cancel(id)
+./gui.py:    def show_tip(self, event=None):
+./gui.py:        if self.tip_window or not self.text: return
+./gui.py:        self.tip_window = tw = tk.Toplevel(self.widget)
+./gui.py:        tw.wm_overrideredirect(True)
+./gui.py:        tw.wm_geometry(f"+{self.x + 15}+{self.y + 15}")
+./gui.py:        tw.attributes('-topmost', True)
+./gui.py:        frame = tk.Frame(tw, background="#2b2b2b", highlightbackground="#555555", highlightthickness=1)
+./gui.py:        frame.pack()
+./gui.py:        tk.Label(frame, text=self.text, justify=tk.LEFT, background="#2b2b2b", foreground="#ffffff", relief=tk.FLAT, borderwidth=0, font=("Segoe UI", 9, "normal"), padx=12, pady=8).pack()
+./gui.py:    def hide_tip(self, event=None):
+./gui.py:        if self.tip_window:
+./gui.py:            self.tip_window.destroy()
+./gui.py:            self.tip_window = None
+./gui.py:
+./gui.py:class GalleryFrame(ttk.Frame):
+./gui.py:    def __init__(self, parent, **kwargs):
+./gui.py:        super().__init__(parent, **kwargs)
+./gui.py:        self.paned = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
+./gui.py:        self.paned.pack(fill=tk.BOTH, expand=True)
+./gui.py:
+./gui.py:        self.left_frame = ttk.Frame(self.paned)
+./gui.py:        self.paned.add(self.left_frame, weight=1)
+./gui.py:
+./gui.py:        self.canvas = tk.Canvas(self.left_frame, highlightthickness=0, bg="#f3f3f3")
+./gui.py:        self.scrollbar = ttk.Scrollbar(self.left_frame, orient=tk.VERTICAL, command=self.canvas.yview)
+./gui.py:        self.thumb_frame = ttk.Frame(self.canvas)
+./gui.py:
+./gui.py:        self.thumb_frame.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+./gui.py:        self.canvas.create_window((0, 0), window=self.thumb_frame, anchor="nw")
+./gui.py:        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+./gui.py:        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+./gui.py:        self.scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+./gui.py:
+./gui.py:        self.right_frame = ttk.Frame(self.paned)
+./gui.py:        self.paned.add(self.right_frame, weight=2)
+./gui.py:        self.match_label = ttk.Label(self.right_frame)
+./gui.py:        self.match_label.pack(expand=True, fill=tk.BOTH)
+./gui.py:        self.reset_btn = ttk.Button(self.right_frame, text="Reset Selection", command=self.reset_selection)
+./gui.py:        self.reset_btn.pack(pady=10)
+./gui.py:
+./gui.py:        self.thumb_refs = []
+./gui.py:        self.keypoints = None
+./gui.py:        self.descriptors = None
+./gui.py:        self.K = None
+./gui.py:        self.selected_indices = []
+./gui.py:        self.image_paths = []
+./gui.py:
+./gui.py:    def clear(self):
+./gui.py:        for widget in self.thumb_frame.winfo_children(): widget.destroy()
+./gui.py:        self.thumb_refs.clear();
+./gui.py:        self.selected_indices.clear(); self.image_paths.clear()
+./gui.py:        self.keypoints = None; self.descriptors = None;
+./gui.py:        self.K = None
+./gui.py:        self.match_label.config(image="", text="Select two images to view matches.")
+./gui.py:        self.match_label.image = None
+./gui.py:
+./gui.py:    def set_data(self, keypoints, descriptors, K):
+./gui.py:        self.keypoints = keypoints;
+./gui.py:        self.descriptors = descriptors; self.K = K
+./gui.py:
+./gui.py:    def set_image_paths(self, paths):
+./gui.py:        self.image_paths = paths
+./gui.py:
+./gui.py:    def add_image(self, img_array, title=""):
+./gui.py:        idx = len(self.thumb_refs)
+./gui.py:        img_rgb = cv2.cvtColor(img_array, cv2.COLOR_BGR2RGB)
+./gui.py:        h, w = img_rgb.shape[:2]
+./gui.py:        scale = min(150/w, 100/h)
+./gui.py:        new_w, new_h = int(w*scale), int(h*scale)
+./gui.py:        img_small = cv2.resize(img_rgb, (new_w, new_h))
+./gui.py:        img_tk = ImageTk.PhotoImage(Image.fromarray(img_small))
+./gui.py:
+./gui.py:        frame = ttk.Frame(self.thumb_frame)
+./gui.py:        frame.pack(side=tk.TOP, fill=tk.X, pady=4, padx=4)
+./gui.py:        label = ttk.Label(frame, image=img_tk)
+./gui.py:        label.image = img_tk
+./gui.py:        label.pack(side=tk.LEFT, padx=5)
+./gui.py:        ttk.Label(frame, text=title).pack(side=tk.LEFT, padx=5)
+./gui.py:        label.bind("<Button-1>", lambda e, i=idx: self.on_thumbnail_click(i))
+./gui.py:        self.thumb_refs.append((frame, label, idx))
+./gui.py:
+./gui.py:    def on_thumbnail_click(self, idx):
+./gui.py:        if self.keypoints is None: return
+./gui.py:        if idx in self.selected_indices:
+./gui.py:            self.selected_indices.remove(idx)
+./gui.py:            self._update_thumb_highlight()
+./gui.py:        else:
+./gui.py:            if len(self.selected_indices) < 2:
+./gui.py:                self.selected_indices.append(idx)
+./gui.py:                self._update_thumb_highlight()
+./gui.py:                if len(self.selected_indices) == 2: self.show_matches()
+./gui.py:
+./gui.py:    def _update_thumb_highlight(self):
+./gui.py:        for frame, label, i in self.thumb_refs:
+./gui.py:            frame.config(relief=tk.SOLID, borderwidth=2) if i in self.selected_indices else frame.config(relief=tk.FLAT, borderwidth=0)
+./gui.py:
+./gui.py:    def show_matches(self):
+./gui.py:        if len(self.selected_indices) != 2: return
+./gui.py:        i, j = self.selected_indices
+./gui.py:        desc_i, desc_j = self.descriptors[i], self.descriptors[j]
+./gui.py:        kp_i, kp_j = self.keypoints[i], self.keypoints[j]
+./gui.py:
+./gui.py:        matcher = FeatureMatcher(ratio_thresh=0.75, ransac_thresh=5.0)
+./gui.py:        matches = matcher.match(desc_i, desc_j, kp_i, kp_j)
+./gui.py:        if len(matches) == 0:
+./gui.py:            self.match_label.config(text="No matches found.")
+./gui.py:            return
+./gui.py:
+./gui.py:        inliers = matcher.geometric_verification(matches, kp_i, kp_j, self.K)
+./gui.py:        if len(inliers) == 0: inliers = matches
+./gui.py:        good_matches = [cv2.DMatch(ij[0], ij[1], 0) for ij in inliers]
+./gui.py:
+./gui.py:        img_i, img_j = cv2.imread(self.image_paths[i]), cv2.imread(self.image_paths[j])
+./gui.py:        if img_i is None or img_j is None: return
+./gui.py:        img_matches = cv2.drawMatches(img_i, kp_i, img_j, kp_j, good_matches, None, flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS)
+./gui.py:
+./gui.py:        img_matches_rgb = cv2.cvtColor(img_matches, cv2.COLOR_BGR2RGB)
+./gui.py:        h, w = img_matches_rgb.shape[:2]
+./gui.py:        scale = min(800/w, 600/h) if w > 800 or h > 600 else 1
+./gui.py:        img_matches_rgb = cv2.resize(img_matches_rgb, (int(w*scale), int(h*scale)))
+./gui.py:        img_tk = ImageTk.PhotoImage(Image.fromarray(img_matches_rgb))
+./gui.py:        self.match_label.config(image=img_tk, text="")
+./gui.py:        self.match_label.image = img_tk
+./gui.py:
+./gui.py:    def reset_selection(self):
+./gui.py:        self.selected_indices = []
+./gui.py:        self._update_thumb_highlight()
+./gui.py:        self.match_label.config(image="", text="Select two images to view matches.")
+./gui.py:
+./gui.py:
+./gui.py:class SfMGUI:
+./gui.py:    def __init__(self, root):
+./gui.py:        self.root = root
+./gui.py:        root.title("Orivix - Structure from Motion Suite")
+./gui.py:        root.geometry("1400x900")
+./gui.py:        root.minsize(1200, 700)
+./gui.py:
+./gui.py:        self.style = ttk.Style()
+./gui.py:        if 'clam' in self.style.theme_names(): self.style.theme_use('clam')
+./gui.py:        bg_color = "#f4f4f4"
+./gui.py:        self.root.configure(bg=bg_color)
+./gui.py:        
+./gui.py:        self.style.configure('.', background=bg_color, font=('Segoe UI', 10))
+./gui.py:        self.style.configure('TLabelframe', background=bg_color, padding=15)
+./gui.py:        self.style.configure('TLabelframe.Label', font=('Segoe UI', 11, 'bold'), foreground="#333333", background=bg_color)
+./gui.py:        self.style.configure('TNotebook.Tab', font=('Segoe UI', 10), padding=[15, 5])
+./gui.py:        self.style.map('TNotebook.Tab', background=[('selected', '#ffffff'), ('active', '#e8e8e8')])
+./gui.py:        self.style.configure('Accent.TButton', font=('Segoe UI', 11, 'bold'), foreground='white', background='#0067c0')
+./gui.py:        self.style.configure('Launch.TButton', font=('Segoe UI', 14, 'bold'), foreground='white', background='#28a745', padding=15)
+./gui.py:        
+./gui.py:        self.image_dir = tk.StringVar()
+./gui.py:        self.output_dir = tk.StringVar(value="./results")
+./gui.py:        self.focal_length = tk.StringVar()
+./gui.py:        self.num_features = tk.IntVar(value=5000)
+./gui.py:        self.ratio_thresh = tk.DoubleVar(value=0.75)
+./gui.py:        self.ransac_thresh = tk.DoubleVar(value=5.0)
+./gui.py:        self.ba_iter = tk.IntVar(value=10)
+./gui.py:        self.use_gpu = tk.BooleanVar(value=False)
+./gui.py:        self.use_hybrid = tk.BooleanVar(value=False)
+./gui.py:        
+./gui.py:        self.min_matches = tk.IntVar(value=20)
+./gui.py:        self.min_inliers = tk.IntVar(value=10)
+./gui.py:        self.min_pnp_matches = tk.IntVar(value=15)
+./gui.py:        self.pnp_reproj_error = tk.DoubleVar(value=8.0)
+./gui.py:        self.min_pnp_inliers = tk.IntVar(value=8)
+./gui.py:        self.match_2d3d_ratio = tk.DoubleVar(value=0.7)
+./gui.py:
+./gui.py:        self.status_text = tk.StringVar(value="Ready")
+./gui.py:        self.controls_enabled = True
+./gui.py:        self.current_pc_data = None
+./gui.py:        self.current_run_dir = None
+./gui.py:        self.paper_tk_imgs = []
+./gui.py:
+./gui.py:        self.create_widgets()
+./gui.py:        self.log_redirector = TextRedirector(self.log_text)
+./gui.py:        sys.stdout = self.log_redirector
+./gui.py:
+./gui.py:    def create_widgets(self):
+./gui.py:        mainframe = ttk.Frame(self.root, padding="20")
+./gui.py:        mainframe.pack(fill=tk.BOTH, expand=True)
+./gui.py:
+./gui.py:        control_frame = ttk.LabelFrame(mainframe, text="Pipeline Settings")
+./gui.py:        control_frame.pack(fill=tk.X, pady=(0,15))
+./gui.py:
+./gui.py:        row0 = ttk.Frame(control_frame)
+./gui.py:        row0.pack(fill=tk.X, pady=8)
+./gui.py:        ttk.Label(row0, text="Image folder:", width=15).pack(side=tk.LEFT)
+./gui.py:        ttk.Entry(row0, textvariable=self.image_dir, width=50).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+./gui.py:        ttk.Button(row0, text="Browse", command=self.browse_image_dir).pack(side=tk.LEFT, padx=5)
+./gui.py:        self.run_button = ttk.Button(row0, text="▶ Start Pipeline", command=self.run_pipeline, style='Accent.TButton', width=18)
+./gui.py:        self.run_button.pack(side=tk.RIGHT, padx=10)
+./gui.py:
+./gui.py:        row1 = ttk.Frame(control_frame)
+./gui.py:        row1.pack(fill=tk.X, pady=8)
+./gui.py:        ttk.Label(row1, text="Output folder:", width=15).pack(side=tk.LEFT)
+./gui.py:        ttk.Entry(row1, textvariable=self.output_dir, width=50).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+./gui.py:        ttk.Button(row1, text="Browse", command=self.browse_output_dir).pack(side=tk.LEFT, padx=5)
+./gui.py:
+./gui.py:        row2 = ttk.Frame(control_frame)
+./gui.py:        row2.pack(fill=tk.X, pady=8)
+./gui.py:        ttk.Label(row2, text="Focal length (px):", width=15).pack(side=tk.LEFT)
+./gui.py:        focal_entry = ttk.Entry(row2, textvariable=self.focal_length, width=20)
+./gui.py:        focal_entry.pack(side=tk.LEFT, padx=5)
+./gui.py:        ttk.Label(row2, text="(Leave empty for auto-calculation)").pack(side=tk.LEFT)
+./gui.py:        ToolTip(focal_entry, "What it is: The focal length of the camera in pixels.\nWhat it does: Used to initialize the camera matrix. If left empty, it is estimated based on image dimensions.")
+./gui.py:
+./gui.py:        self.param_notebook = ttk.Notebook(control_frame)
+./gui.py:        self.param_notebook.pack(fill=tk.X, pady=15)
+./gui.py:        basic_frame = ttk.Frame(self.param_notebook, padding=10)
+./gui.py:        self.param_notebook.add(basic_frame, text="Basic Parameters")
+./gui.py:        self.create_basic_tab(basic_frame)
+./gui.py:        adv_frame = ttk.Frame(self.param_notebook, padding=10)
+./gui.py:        self.param_notebook.add(adv_frame, text="Advanced Parameters")
+./gui.py:        self.create_advanced_tab(adv_frame)
+./gui.py:
+./gui.py:        toggles_frame = ttk.Frame(control_frame)
+./gui.py:        toggles_frame.pack(fill=tk.X, pady=8)
+./gui.py:        
+./gui.py:        self.hybrid_check = ttk.Checkbutton(toggles_frame, text="Use Hybrid Point‑Line SfM", variable=self.use_hybrid)
+./gui.py:        self.hybrid_check.pack(side=tk.LEFT, padx=(0, 20))
+./gui.py:        ToolTip(self.hybrid_check, "What it is: Enables line features alongside standard point features.\nWhat it does: Can improve reconstruction in textureless or architectural environments.")
+./gui.py:
+./gui.py:        self.gpu_check = ttk.Checkbutton(toggles_frame, text="Use GPU for dense reconstruction", variable=self.use_gpu)
+./gui.py:        self.gpu_check.pack(side=tk.LEFT)
+./gui.py:        if not GPU_DENSE_AVAILABLE:
+./gui.py:            self.gpu_check.config(state=tk.DISABLED)
+./gui.py:            self.use_gpu.set(False)
+./gui.py:
+./gui.py:        self.progress = ttk.Progressbar(mainframe, mode='indeterminate')
+./gui.py:        self.progress.pack(fill=tk.X, pady=(0, 10))
+./gui.py:
+./gui.py:        self.notebook = ttk.Notebook(mainframe)
+./gui.py:        self.notebook.pack(fill=tk.BOTH, expand=True)
+./gui.py:
+./gui.py:        # Tab 1: Log
+./gui.py:        log_frame = ttk.Frame(self.notebook, padding=5)
+./gui.py:        self.notebook.add(log_frame, text="System Log")
+./gui.py:        self.log_text = tk.Text(log_frame, wrap=tk.WORD, font=("Consolas", 10), bg='#1e1e1e', fg='#cccccc', padx=10, pady=10)
+./gui.py:        scrollbar = ttk.Scrollbar(log_frame, orient=tk.VERTICAL, command=self.log_text.yview)
+./gui.py:        self.log_text.configure(yscrollcommand=scrollbar.set)
+./gui.py:        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+./gui.py:        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+./gui.py:
+./gui.py:        gallery_frame = ttk.Frame(self.notebook, padding=5)
+./gui.py:        self.notebook.add(gallery_frame, text="SIFT Gallery")
+./gui.py:        self.gallery = GalleryFrame(gallery_frame)
+./gui.py:        self.gallery.pack(fill=tk.BOTH, expand=True)
+./gui.py:        
+./gui.py:        self.paper_tab = ttk.Frame(self.notebook)
+./gui.py:        self.notebook.add(self.paper_tab, text="Paper Figures")
+./gui.py:        
+./gui.py:        self.paper_canvas = tk.Canvas(self.paper_tab, bg="#f4f4f4")
+./gui.py:        self.paper_scrollbar = ttk.Scrollbar(self.paper_tab, orient="vertical", command=self.paper_canvas.yview)
+./gui.py:        self.paper_frame = ttk.Frame(self.paper_canvas)
+./gui.py:        
+./gui.py:        self.paper_frame.bind("<Configure>", lambda e: self.paper_canvas.configure(scrollregion=self.paper_canvas.bbox("all")))
+./gui.py:        self.paper_canvas.create_window((0, 0), window=self.paper_frame, anchor="nw")
+./gui.py:        self.paper_canvas.configure(yscrollcommand=self.paper_scrollbar.set)
+./gui.py:        
+./gui.py:        self.paper_canvas.pack(side="left", fill="both", expand=True)
+./gui.py:        self.paper_scrollbar.pack(side="right", fill="y")
+./gui.py:        
+./gui.py:        self.fig_labels = []
+./gui.py:        titles = [
+./gui.py:            "Fig 1: Raw SIFT Matches (sift1.png)", "Fig 2: RANSAC Inliers (sift2.png)", 
+./gui.py:            "Fig 3: Epipolar Geometry (sift3.png)", "Fig 4: Verified Track (sift4.png)",
+./gui.py:            "Fig 5: GUI Interface (pyvista_ui.png)", "Fig 6: 3D Sparse Cloud (figure6.png)"
+./gui.py:        ]
+./gui.py:        
+./gui.py:        for i in range(3):
+./gui.py:            for j in range(2):
+./gui.py:                idx = i*2 + j
+./gui.py:                frame = ttk.Frame(self.paper_frame)
+./gui.py:                frame.grid(row=i, column=j, sticky="nsew", padx=10, pady=10)
+./gui.py:                ttk.Label(frame, text=titles[idx], font=("Segoe UI", 11, "bold")).pack(side=tk.TOP, pady=5)
+./gui.py:                lbl = ttk.Label(frame, text="Awaiting pipeline generation...", anchor=tk.CENTER, background="#e0e0e0", width=50)
+./gui.py:                lbl.pack(fill=tk.BOTH, expand=True, ipady=50)
+./gui.py:                self.fig_labels.append(lbl)
+./gui.py:
+./gui.py:        pc_frame = ttk.Frame(self.notebook, padding=5)
+./gui.py:        self.notebook.add(pc_frame, text="Open3D Visualizer")
+./gui.py:        center_frame = ttk.Frame(pc_frame)
+./gui.py:        center_frame.place(relx=0.5, rely=0.5, anchor=tk.CENTER)
+./gui.py:        self.viewer_status_label = ttk.Label(center_frame, text="Awaiting reconstruction results...", font=("Segoe UI", 12), foreground="#666666")
+./gui.py:        self.viewer_status_label.pack(pady=20)
+./gui.py:        
+./gui.py:        ttk.Label(center_frame, text="Advanced Open3D viewer. Includes UI panel.", font=("Segoe UI", 10, "italic")).pack(pady=5)
+./gui.py:        
+./gui.py:        self.launch_viewer_btn = ttk.Button(center_frame, text="OPEN ADVANCED 3D VIEWER", style='Launch.TButton', command=self.launch_open3d_viewer, state=tk.DISABLED)
+./gui.py:        self.launch_viewer_btn.pack(ipady=15, ipadx=30)
+./gui.py:
+./gui.py:        status_frame = ttk.Frame(self.root, padding=(10, 5))
+./gui.py:        status_frame.pack(side=tk.BOTTOM, fill=tk.X)
+./gui.py:        ttk.Label(status_frame, textvariable=self.status_text, font=('Segoe UI', 9)).pack(side=tk.LEFT)
+./gui.py:
+./gui.py:    def create_basic_tab(self, parent):
+./gui.py:        left = ttk.Frame(parent)
+./gui.py:        left.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5, pady=5)
+./gui.py:        right = ttk.Frame(parent)
+./gui.py:        right.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=5, pady=5)
+./gui.py:        ttk.Label(left, text="SIFT features:").grid(row=0, column=0, sticky=tk.W, pady=5)
+./gui.py:        ttk.Entry(left, textvariable=self.num_features, width=15).grid(row=0, column=1, padx=10)
+./gui.py:        ttk.Label(left, text="Lowe's ratio:").grid(row=1, column=0, sticky=tk.W, pady=5)
+./gui.py:        ttk.Entry(left, textvariable=self.ratio_thresh, width=15).grid(row=1, column=1, padx=10)
+./gui.py:        ttk.Label(right, text="RANSAC thresh (px):").grid(row=0, column=0, sticky=tk.W, pady=5)
+./gui.py:        ttk.Entry(right, textvariable=self.ransac_thresh, width=15).grid(row=0, column=1, padx=10)
+./gui.py:        ttk.Label(right, text="BA iterations:").grid(row=1, column=0, sticky=tk.W, pady=5)
+./gui.py:        ttk.Entry(right, textvariable=self.ba_iter, width=15).grid(row=1, column=1, padx=10)
+./gui.py:
+./gui.py:    def create_advanced_tab(self, parent):
+./gui.py:        left = ttk.Frame(parent)
+./gui.py:        left.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5, pady=5)
+./gui.py:        right = ttk.Frame(parent)
+./gui.py:        right.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=5, pady=5)
+./gui.py:        ttk.Label(left, text="Min matches per pair:").grid(row=0, column=0, sticky=tk.W, pady=5)
+./gui.py:        ttk.Entry(left, textvariable=self.min_matches, width=15).grid(row=0, column=1, padx=10)
+./gui.py:        ttk.Label(left, text="Min inliers after F:").grid(row=1, column=0, sticky=tk.W, pady=5)
+./gui.py:        ttk.Entry(left, textvariable=self.min_inliers, width=15).grid(row=1, column=1, padx=10)
+./gui.py:        ttk.Label(left, text="Min 2D-3D for PnP:").grid(row=2, column=0, sticky=tk.W, pady=5)
+./gui.py:        ttk.Entry(left, textvariable=self.min_pnp_matches, width=15).grid(row=2, column=1, padx=10)
+./gui.py:        ttk.Label(right, text="PnP reproj error (px):").grid(row=0, column=0, sticky=tk.W, pady=5)
+./gui.py:        ttk.Entry(right, textvariable=self.pnp_reproj_error, width=15).grid(row=0, column=1, padx=10)
+./gui.py:        ttk.Label(right, text="Min PnP inliers:").grid(row=1, column=0, sticky=tk.W, pady=5)
+./gui.py:        ttk.Entry(right, textvariable=self.min_pnp_inliers, width=15).grid(row=1, column=1, padx=10)
+./gui.py:        ttk.Label(right, text="2D-3D match ratio:").grid(row=2, column=0, sticky=tk.W, pady=5)
+./gui.py:        ttk.Entry(right, textvariable=self.match_2d3d_ratio, width=15).grid(row=2, column=1, padx=10)
+./gui.py:
+./gui.py:    def browse_image_dir(self):
+./gui.py:        dirname = filedialog.askdirectory()
+./gui.py:        if dirname: self.image_dir.set(dirname)
+./gui.py:
+./gui.py:    def browse_output_dir(self):
+./gui.py:        dirname = filedialog.askdirectory()
+./gui.py:        if dirname: self.output_dir.set(dirname)
+./gui.py:
+./gui.py:    def log(self, message):
+./gui.py:        self.log_text.insert(tk.END, message + "\n")
+./gui.py:        self.log_text.see(tk.END)
+./gui.py:        self.root.update_idletasks()
+./gui.py:
+./gui.py:    def finalize_pipeline(self, points, colors, poses, image_indices):
+./gui.py:        self.current_pc_data = (points, colors, poses)
+./gui.py:        self.viewer_status_label.config(text="3D Model generated successfully.", foreground="#28a745")
+./gui.py:        self.launch_viewer_btn.config(state=tk.NORMAL)
+./gui.py:        
+./gui.py:        self.log("\nGenerating Final Paper Figures...")
+./gui.py:        
+./gui.py:        # UI Screenshot
+./gui.py:        try:
+./gui.py:            self.root.update()
+./gui.py:            x = self.root.winfo_rootx()
+./gui.py:            y = self.root.winfo_rooty()
+./gui.py:            w = self.root.winfo_width()
+./gui.py:            h = self.root.winfo_height()
+./gui.py:            img_ui = ImageGrab.grab(bbox=(x, y, x+w, y+h))
+./gui.py:            ui_path = os.path.join(self.current_run_dir, "pyvista_ui.png")
+./gui.py:            img_ui.save(ui_path)
+./gui.py:        except Exception:
+./gui.py:            pass
+./gui.py:
+./gui.py:        # FAILSAFE 3D SCREENSHOT USING MATPLOTLIB (WITH CAMERAS FOR THE PAPER)
+./gui.py:        try:
+./gui.py:            fig = plt.figure(figsize=(10, 8))
+./gui.py:            ax = fig.add_subplot(111, projection='3d')
+./gui.py:            ax.set_facecolor('#2a2a2a')
+./gui.py:            fig.patch.set_facecolor('#2a2a2a')
+./gui.py:            
+./gui.py:            c = np.clip(colors, 0, 255) / 255.0
+./gui.py:            ax.scatter(points[:,0], points[:,1], points[:,2], c=c, s=5.0, alpha=0.8)
+./gui.py:            
+./gui.py:            if poses is not None:
+./gui.py:                for R, t in poses:
+./gui.py:                    center = -R.T @ t
+./gui.py:                    ax.scatter(center[0], center[1], center[2], c='red', s=50, marker='^')
+./gui.py:
+./gui.py:            ax.grid(False)
+./gui.py:            ax.axis('off')
+./gui.py:            plt.savefig(os.path.join(self.current_run_dir, "figure6.png"), bbox_inches='tight', facecolor=fig.get_facecolor())
+./gui.py:            plt.close(fig)
+./gui.py:        except Exception as e:
+./gui.py:            self.log(f"Failsafe 3D render failed: {e}")
+./gui.py:
+./gui.py:        self.display_all_paper_figures()
+./gui.py:
+./gui.py:        self.log("\n=======================================================")
+./gui.py:        self.log("✅ PIPELINE COMPLETE. ALL PAPER FIGURES SAVED.")
+./gui.py:        self.log(f"✅ Saved to: {self.current_run_dir}")
+./gui.py:        self.log("✅ You can now click 'OPEN ADVANCED 3D VIEWER'.")
+./gui.py:        self.log("=======================================================")
+./gui.py:        
+./gui.py:        self.progress.stop()
+./gui.py:        self.toggle_controls(True)
+./gui.py:        self.status_text.set("Ready")
+./gui.py:
+./gui.py:    def display_all_paper_figures(self):
+./gui.py:        titles_files = [
+./gui.py:            "sift1.png", "sift2.png", "sift3.png", 
+./gui.py:            "sift4.png", "pyvista_ui.png", "figure6.png"
+./gui.py:        ]
+./gui.py:        self.paper_tk_imgs.clear() 
+./gui.py:        
+./gui.py:        for i, filename in enumerate(titles_files):
+./gui.py:            filepath = os.path.join(self.current_run_dir, filename)
+./gui.py:            lbl = self.fig_labels[i]
+./gui.py:            
+./gui.py:            if os.path.exists(filepath):
+./gui.py:                try:
+./gui.py:                    img = Image.open(filepath)
+./gui.py:                    img.thumbnail((500, 350), Image.Resampling.LANCZOS)
+./gui.py:                    img_tk = ImageTk.PhotoImage(img)
+./gui.py:                    self.paper_tk_imgs.append(img_tk)
+./gui.py:                    lbl.config(image=img_tk, text="")
+./gui.py:                except Exception:
+./gui.py:                    pass
+./gui.py:            else:
+./gui.py:                lbl.config(text=f"Image not generated: {filename}")
+./gui.py:
+./gui.py:    # =====================================================================
+./gui.py:    # 2. UPDATED LOGIC: Advanced Viewer with UI Options (Save, Pan, Zoom)
+./gui.py:    # =====================================================================
+./gui.py:    def launch_open3d_viewer(self):
+./gui.py:        if self.current_pc_data is None: return
+./gui.py:        
+./gui.py:        points, colors, poses = self.current_pc_data
+./gui.py:        self.log("\nLaunching Advanced Open3D Interactive Viewer...")
+./gui.py:        
+./gui.py:        pcd = o3d.geometry.PointCloud()
+./gui.py:        pcd.points = o3d.utility.Vector3dVector(points)
+./gui.py:        if colors is not None:
+./gui.py:            pcd.colors = o3d.utility.Vector3dVector(np.clip(colors, 0, 255) / 255.0)
+./gui.py:            
+./gui.py:        geometries = [pcd]
+./gui.py:        
+./gui.py:        if poses is not None:
+./gui.py:            for R, t in poses:
+./gui.py:                cam_frame = o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.5)
+./gui.py:                cam_center = -R.T @ t
+./gui.py:                transform = np.eye(4)
+./gui.py:                transform[:3, :3] = R.T
+./gui.py:                transform[:3, 3] = cam_center
+./gui.py:                cam_frame.transform(transform)
+./gui.py:                geometries.append(cam_frame)
+./gui.py:
+./gui.py:        try:
+./gui.py:            # Attempts to use the modern Open3D WebRTC-based GUI with a full side-panel
+./gui.py:            self.log("Use the right-side panel to Save, adjust point sizes, and change materials.")
+./gui.py:            o3d.visualization.draw(geometries, title="Orivix Advanced 3D Viewer")
+./gui.py:        except AttributeError:
+./gui.py:            # Fallback for older versions of Open3D: provides cropping and saving
+./gui.py:            self.log("Viewer Shortcuts: [S] Save | [K] Lock/Unlock | [C] Crop | [Mouse] Pan/Zoom")
+./gui.py:            o3d.visualization.draw_geometries_with_editing(
+./gui.py:                geometries, 
+./gui.py:                window_name="Orivix Advanced Viewer - Press 'S' to Save, 'C' to Crop", 
+./gui.py:                width=1280, 
+./gui.py:                height=720
+./gui.py:            )
+./gui.py:    # =====================================================================
+./gui.py:
+./gui.py:    def toggle_controls(self, enabled):
+./gui.py:        state = tk.NORMAL if enabled else tk.DISABLED
+./gui.py:        for child in self.root.winfo_children():
+./gui.py:            if isinstance(child, (ttk.Entry, ttk.Button, ttk.Checkbutton)):
+./gui.py:                try: child.config(state=state)
+./gui.py:                except: pass
+./gui.py:        self.run_button.config(state=state if not enabled else tk.NORMAL)
+./gui.py:        self.controls_enabled = enabled
+./gui.py:
+./gui.py:    def run_pipeline(self):
+./gui.py:        self.toggle_controls(False)
+./gui.py:        self.launch_viewer_btn.config(state=tk.DISABLED)
+./gui.py:        self.viewer_status_label.config(text="Processing...", foreground="#666666")
+./gui.py:        self.progress.start()
+./gui.py:        self.status_text.set("Running...")
+./gui.py:        self.log_text.delete(1.0, tk.END)
+./gui.py:        self.gallery.clear()
+./gui.py:        for lbl in self.fig_labels:
+./gui.py:            lbl.config(image="", text="Awaiting pipeline generation...")
+./gui.py:
+./gui.py:        thread = threading.Thread(target=self._pipeline_thread)
+./gui.py:        thread.daemon = True
+./gui.py:        thread.start()
+./gui.py:
+./gui.py:    def _pipeline_thread(self):
+./gui.py:        try:
+./gui.py:            img_dir = self.image_dir.get()
+./gui.py:            out_dir = self.output_dir.get()
+./gui.py:            focal_str = self.focal_length.get().strip()
+./gui.py:            focal = float(focal_str) if focal_str else None
+./gui.py:            num_feat = self.num_features.get()
+./gui.py:            ratio = self.ratio_thresh.get()
+./gui.py:            ransac = self.ransac_thresh.get()
+./gui.py:            ba_iter = self.ba_iter.get()
+./gui.py:            
+./gui.py:            min_matches = self.min_matches.get()
+./gui.py:            min_inliers = self.min_inliers.get()
+./gui.py:            min_pnp_matches = self.min_pnp_matches.get()
+./gui.py:            pnp_reproj_error = self.pnp_reproj_error.get()
+./gui.py:            min_pnp_inliers = self.min_pnp_inliers.get()
+./gui.py:            match_2d3d_ratio = self.match_2d3d_ratio.get()
+./gui.py:
+./gui.py:            if not img_dir:
+./gui.py:                self.log("ERROR: Please select an image folder.")
+./gui.py:                return
+./gui.py:            image_paths = get_image_files(img_dir)
+./gui.py:            if len(image_paths) < 2:
+./gui.py:                self.log("ERROR: Need at least 2 images.")
+./gui.py:                return
+./gui.py:
+./gui.py:            self.current_run_dir = get_next_run_dir(out_dir)
+./gui.py:            self.log(f"Results will be saved in: {self.current_run_dir}")
+./gui.py:
+./gui.py:            images = []
+./gui.py:            valid_paths = []
+./gui.py:            for p in image_paths:
+./gui.py:                img = cv2.imread(p)
+./gui.py:                if img is not None:
+./gui.py:                    images.append(img)
+./gui.py:                    valid_paths.append(p)
+./gui.py:            if len(images) < 2:
+./gui.py:                self.log("ERROR: Not enough valid images.")
+./gui.py:                return
+./gui.py:
+./gui.py:            self.root.after(0, self.gallery.set_image_paths, valid_paths)
+./gui.py:
+./gui.py:            if focal is None:
+./gui.py:                h, w = images[0].shape[:2]
+./gui.py:                focal = max(h, w) * 1.2
+./gui.py:            principal = (images[0].shape[1]/2, images[0].shape[0]/2)
+./gui.py:            camera = Camera(focal, principal)
+./gui.py:
+./gui.py:            self.log("Extracting SIFT features...")
+./gui.py:            extractor = SIFTExtractor(n_features=num_feat)
+./gui.py:            keypoints, descriptors = [], []
+./gui.py:            for idx, img in enumerate(images):
+./gui.py:                kp, desc = extractor.extract(img)
+./gui.py:                keypoints.append(kp)
+./gui.py:                descriptors.append(desc)
+./gui.py:                vis = cv2.drawKeypoints(img, kp, None, flags=cv2.DRAW_MATCHES_FLAGS_DRAW_RICH_KEYPOINTS)
+./gui.py:                self.root.after(0, self.gallery.add_image, vis, f"Image {idx}")
+./gui.py:
+./gui.py:            self.root.after(0, self.gallery.set_data, keypoints, descriptors, camera.K)
+./gui.py:
+./gui.py:            self.log("Matching images...")
+./gui.py:            matcher = FeatureMatcher(ratio_thresh=ratio, ransac_thresh=ransac)
+./gui.py:            match_graph = {}
+./gui.py:            n = len(images)
+./gui.py:            paper_figs_generated = False 
+./gui.py:            
+./gui.py:            for i in range(n):
+./gui.py:                for j in range(i+1, n):
+./gui.py:                    matches = matcher.match(descriptors[i], descriptors[j], keypoints[i], keypoints[j])
+./gui.py:                    if len(matches) > min_matches:
+./gui.py:                        inliers = matcher.geometric_verification(matches, keypoints[i], keypoints[j], camera.K)
+./gui.py:                        if len(inliers) > min_inliers:
+./gui.py:                            match_graph[(i, j)] = inliers
+./gui.py:                            
+./gui.py:                            if len(inliers) > 50 and not paper_figs_generated:
+./gui.py:                                try:
+./gui.py:                                    img1, img2 = images[i], images[j]
+./gui.py:                                    kp1, kp2 = keypoints[i], keypoints[j]
+./gui.py:                                    
+./gui.py:                                    raw_dmatches = [cv2.DMatch(m[0], m[1], 0) for m in matches]
+./gui.py:                                    img_raw = cv2.drawMatches(img1, kp1, img2, kp2, raw_dmatches[:500], None, flags=2)
+./gui.py:                                    cv2.imwrite(os.path.join(self.current_run_dir, "sift1.png"), img_raw)
+./gui.py:                                    
+./gui.py:                                    inlier_dmatches = [cv2.DMatch(m[0], m[1], 0) for m in inliers]
+./gui.py:                                    img_inliers = cv2.drawMatches(img1, kp1, img2, kp2, inlier_dmatches, None, matchColor=(0,255,0), flags=2)
+./gui.py:                                    cv2.imwrite(os.path.join(self.current_run_dir, "sift2.png"), img_inliers)
+./gui.py:                                    
+./gui.py:                                    pts1 = np.float32([kp1[m[0]].pt for m in inliers])
+./gui.py:                                    pts2 = np.float32([kp2[m[1]].pt for m in inliers])
+./gui.py:                                    F, _ = cv2.findFundamentalMat(pts1, pts2, cv2.FM_LMEDS)
+./gui.py:                                    
+./gui.py:                                    def draw_epilines(imgA, imgB, lines, ptA, ptB):
+./gui.py:                                        r, c = imgA.shape[:2]
+./gui.py:                                        imgA_col, imgB_col = imgA.copy(), imgB.copy()
+./gui.py:                                        for r, pA, pB in zip(lines, ptA, ptB):
+./gui.py:                                            color = tuple(np.random.randint(0, 255, 3).tolist())
+./gui.py:                                            x0, y0 = map(int, [0, -r[2]/r[1]])
+./gui.py:                                            x1, y1 = map(int, [c, -(r[2]+r[0]*c)/r[1]])
+./gui.py:                                            imgA_col = cv2.line(imgA_col, (x0, y0), (x1, y1), color, 2)
+./gui.py:                                            imgA_col = cv2.circle(imgA_col, tuple(map(int, pA)), 5, color, -1)
+./gui.py:                                            imgB_col = cv2.circle(imgB_col, tuple(map(int, pB)), 5, color, -1)
+./gui.py:                                        return imgA_col, imgB_col
+./gui.py:                                        
+./gui.py:                                    lines1 = cv2.computeCorrespondEpilines(pts2[:15].reshape(-1, 1, 2), 2, F).reshape(-1, 3)
+./gui.py:                                    img5, _ = draw_epilines(img1, img2, lines1, pts1[:15], pts2[:15])
+./gui.py:                                    lines2 = cv2.computeCorrespondEpilines(pts1[:15].reshape(-1, 1, 2), 1, F).reshape(-1, 3)
+./gui.py:                                    img6, _ = draw_epilines(img2, img1, lines2, pts2[:15], pts1[:15])
+./gui.py:                                    
+./gui.py:                                    img_epipolar = np.hstack((cv2.resize(img5, (0,0), fx=0.5, fy=0.5), cv2.resize(img6, (0,0), fx=0.5, fy=0.5)))
+./gui.py:                                    cv2.imwrite(os.path.join(self.current_run_dir, "sift3.png"), img_epipolar)
+./gui.py:                                    
+./gui.py:                                    img_verified = cv2.drawMatches(img1, kp1, img2, kp2, inlier_dmatches[:10], None, matchColor=(255,0,0), singlePointColor=(0,0,255), flags=2)
+./gui.py:                                    cv2.imwrite(os.path.join(self.current_run_dir, "sift4.png"), img_verified)
+./gui.py:                                    paper_figs_generated = True
+./gui.py:                                except Exception:
+./gui.py:                                    pass
+./gui.py:
+./gui.py:            self.log("Running incremental SfM...")
+./gui.py:            sfm = IncrementalSfM(camera)
+./gui.py:            sfm.run(images, keypoints, descriptors, [[]]*n, [[]]*n, match_graph, [],
+./gui.py:                    min_pnp_matches=min_pnp_matches, pnp_reproj_error=pnp_reproj_error,
+./gui.py:                    min_pnp_inliers=min_pnp_inliers, match_2d3d_ratio=match_2d3d_ratio)
+./gui.py:
+./gui.py:            if len(sfm.tracks) == 0:
+./gui.py:                self.log("ERROR: No points reconstructed.")
+./gui.py:                return
+./gui.py:
+./gui.py:            orig_to_pose = {orig_idx: p_idx for p_idx, orig_idx in enumerate(sfm.image_indices)}
+./gui.py:
+./gui.py:            self.log("Running point-only bundle adjustment...")
+./gui.py:            observations = [(pt_idx, orig_to_pose[o_idx], keypoints[o_idx][f_idx].pt[0], keypoints[o_idx][f_idx].pt[1])
+./gui.py:                            for pt_idx, obs in enumerate(sfm.track_observations) for o_idx, f_idx in obs.items() if o_idx in orig_to_pose]
+./gui.py:            
+./gui.py:            sfm.poses, sfm.tracks = bundle_adjustment(camera, sfm.poses, sfm.tracks, observations, max_nfev=ba_iter)
+./gui.py:
+./gui.py:            sparse_points = np.array(sfm.tracks)
+./gui.py:            sparse_colors = np.array(sfm.track_colors)
+./gui.py:
+./gui.py:            # =====================================================================
+./gui.py:            # 1. UPDATED LOGIC: Remove statistical outliers
+./gui.py:            # =====================================================================
+./gui.py:            if len(sparse_points) > 0:
+./gui.py:                self.log("Filtering outliers from the sparse point cloud...")
+./gui.py:                temp_pcd = o3d.geometry.PointCloud()
+./gui.py:                temp_pcd.points = o3d.utility.Vector3dVector(sparse_points)
+./gui.py:                temp_pcd.colors = o3d.utility.Vector3dVector(np.clip(sparse_colors, 0, 255) / 255.0)
+./gui.py:                
+./gui.py:                # Filters out points that have fewer neighbors or are too far away
+./gui.py:                clean_pcd, ind = temp_pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
+./gui.py:                
+./gui.py:                sparse_points = np.asarray(clean_pcd.points)
+./gui.py:                # Convert colors back to 0-255 uint8 format for your write_ply utility
+./gui.py:                sparse_colors = (np.asarray(clean_pcd.colors) * 255.0).astype(np.uint8)
+./gui.py:            # =====================================================================
+./gui.py:
+./gui.py:            write_ply(os.path.join(self.current_run_dir, 'sparse.ply'), sparse_points, sparse_colors)
+./gui.py:
+./gui.py:            if hasattr(sfm, 'image_indices') and len(sfm.image_indices) == len(sfm.poses):
+./gui.py:                with open(os.path.join(self.current_run_dir, 'images.txt'), 'w') as f:
+./gui.py:                    f.write("# Image list with two lines of data per image:\n#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, IMAGE_NAME\n#   POINTS2D[] as (X, Y, POINT3D_ID)\n")
+./gui.py:                    for cam_idx, (orig_img_idx, (R_mat, t_vec)) in enumerate(zip(sfm.image_indices, sfm.poses)):
+./gui.py:                        r = Rotation.from_matrix(R_mat)
+./gui.py:                        qw, qx, qy, qz = r.as_quat()[3], r.as_quat()[0], r.as_quat()[1], r.as_quat()[2]
+./gui.py:                        f.write(f"{cam_idx+1} {qw:.8f} {qx:.8f} {qy:.8f} {qz:.8f} {t_vec[0]:.8f} {t_vec[1]:.8f} {t_vec[2]:.8f} 1 {os.path.basename(valid_paths[orig_img_idx])}\n\n")
+./gui.py:
+./gui.py:                with open(os.path.join(self.current_run_dir, 'cameras.txt'), 'w') as f:
+./gui.py:                    f.write("# Camera list with one line of data per camera:\n#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]\n")
+./gui.py:                    f.write(f"1 PINHOLE {images[0].shape[1]} {images[0].shape[0]} {camera.K[0,0]} {camera.K[1,1]} {camera.K[0,2]} {camera.K[1,2]}\n")
+./gui.py:
+./gui.py:            self.root.after(0, self.finalize_pipeline, sparse_points, sparse_colors, sfm.poses, sfm.image_indices)
+./gui.py:
+./gui.py:        except Exception as e:
+./gui.py:            import traceback
+./gui.py:            self.log(f"ERROR: {str(e)}")
+./gui.py:            traceback.print_exc(file=sys.stdout)
+./gui.py:            self.progress.stop()
+./gui.py:            self.root.after(0, self.toggle_controls, True)
+./gui.py:            self.status_text.set("Ready")
+./gui.py:
+./gui.py:#############################################
+./gui.py:'''
+./gui.py:import tkinter as tk
+./gui.py:from tkinter import ttk, filedialog
+./gui.py:import threading
+./gui.py:import sys
+./gui.py:import os
+./gui.py:import numpy as np
+./gui.py:import cv2
+./gui.py:from PIL import Image, ImageTk
+./gui.py:from scipy.spatial.transform import Rotation
+./gui.py:import open3d as o3d
+./gui.py:
+./gui.py:from sfm.camera import Camera
+./gui.py:from sfm.features import SIFTExtractor, extract_lines, compute_line_descriptors
+./gui.py:from sfm.matching import FeatureMatcher
+./gui.py:from sfm.reconstruction import IncrementalSfM
+./gui.py:from sfm.optimization import bundle_adjustment
+./gui.py:from sfm.utils import get_image_files, read_image, write_ply, fuse_depth_maps
+./gui.py:from sfm.line_matching import LineMatcher
+./gui.py:from sfm.hybrid_optimization import hybrid_bundle_adjustment
+./gui.py:
+./gui.py:try:
+./gui.py:    from engine.ai_depth import AIDepthEstimator
+./gui.py:    AI_DEPTH_AVAILABLE = True
+./gui.py:except ImportError:
+./gui.py:    AIDepthEstimator = None
+./gui.py:    AI_DEPTH_AVAILABLE = False
+./gui.py:
+./gui.py:try:
+./gui.py:    from sfm.dense import MultiViewStereoGPU
+./gui.py:    GPU_DENSE_AVAILABLE = True
+./gui.py:except ImportError:
+./gui.py:    GPU_DENSE_AVAILABLE = False
+./gui.py:
+./gui.py:
+./gui.py:class TextRedirector:
+./gui.py:    def __init__(self, widget):
+./gui.py:        self.widget = widget
+./gui.py:
+./gui.py:    def write(self, s):
+./gui.py:        self.widget.insert(tk.END, s)
+./gui.py:        self.widget.see(tk.END)
+./gui.py:        self.widget.update_idletasks()
+./gui.py:
+./gui.py:    def flush(self):
+./gui.py:        pass
+./gui.py:
+./gui.py:
+./gui.py:def get_next_run_dir(base_dir):
+./gui.py:    os.makedirs(base_dir, exist_ok=True)
+./gui.py:    existing = [d for d in os.listdir(base_dir) if d.startswith('run_') and os.path.isdir(os.path.join(base_dir, d))]
+./gui.py:    numbers = []
+./gui.py:    for d in existing:
+./gui.py:        try:
+./gui.py:            num = int(d.split('_')[1])
+./gui.py:            numbers.append(num)
+./gui.py:        except:
+./gui.py:            pass
+./gui.py:    next_num = max(numbers) + 1 if numbers else 1
+./gui.py:    run_dir = os.path.join(base_dir, f'run_{next_num:03d}')
+./gui.py:    os.makedirs(run_dir)
+./gui.py:    return run_dir
+./gui.py:
+./gui.py:
+./gui.py:class ToolTip:
+./gui.py:    def __init__(self, widget, text):
+./gui.py:        self.widget = widget
+./gui.py:        self.text = text
+./gui.py:        self.tip_window = None
+./gui.py:        self.id = None
+./gui.py:        self.x = self.y = 0
+./gui.py:        widget.bind('<Enter>', self.enter)
+./gui.py:        widget.bind('<Leave>', self.leave)
+./gui.py:        widget.bind('<Motion>', self.motion)
+./gui.py:
+./gui.py:    def enter(self, event=None):
+./gui.py:        self.schedule()
+./gui.py:
+./gui.py:    def leave(self, event=None):
+./gui.py:        self.unschedule()
+./gui.py:        self.hide_tip()
+./gui.py:
+./gui.py:    def motion(self, event):
+./gui.py:        self.x, self.y = event.x_root, event.y_root
+./gui.py:
+./gui.py:    def schedule(self):
+./gui.py:        self.unschedule()
+./gui.py:        self.id = self.widget.after(400, self.show_tip)
+./gui.py:
+./gui.py:    def unschedule(self):
+./gui.py:        id = self.id
+./gui.py:        self.id = None
+./gui.py:        if id:
+./gui.py:            self.widget.after_cancel(id)
+./gui.py:
+./gui.py:    def show_tip(self, event=None):
+./gui.py:        if self.tip_window or not self.text:
+./gui.py:            return
+./gui.py:        x = self.x + 15
+./gui.py:        y = self.y + 15
+./gui.py:        self.tip_window = tw = tk.Toplevel(self.widget)
+./gui.py:        tw.wm_overrideredirect(True)
+./gui.py:        tw.wm_geometry(f"+{x}+{y}")
+./gui.py:        tw.attributes('-topmost', True)
+./gui.py:
+./gui.py:        frame = tk.Frame(tw, background="#2b2b2b", highlightbackground="#555555", highlightthickness=1)
+./gui.py:        frame.pack()
+./gui.py:        label = tk.Label(frame, text=self.text, justify=tk.LEFT,
+./gui.py:                         background="#2b2b2b", foreground="#ffffff",
+./gui.py:                         relief=tk.FLAT, borderwidth=0,
+./gui.py:                         font=("Segoe UI", 9, "normal"), padx=12, pady=8)
+./gui.py:        label.pack()
+./gui.py:
+./gui.py:    def hide_tip(self, event=None):
+./gui.py:        if self.tip_window:
+./gui.py:            self.tip_window.destroy()
+./gui.py:            self.tip_window = None
+./gui.py:
+./gui.py:
+./gui.py:class GalleryFrame(ttk.Frame):
+./gui.py:    def __init__(self, parent, **kwargs):
+./gui.py:        super().__init__(parent, **kwargs)
+./gui.py:
+./gui.py:        self.paned = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
+./gui.py:        self.paned.pack(fill=tk.BOTH, expand=True)
+./gui.py:
+./gui.py:        self.left_frame = ttk.Frame(self.paned)
+./gui.py:        self.paned.add(self.left_frame, weight=1)
+./gui.py:
+./gui.py:        self.canvas = tk.Canvas(self.left_frame, highlightthickness=0, bg="#f3f3f3")
+./gui.py:        self.scrollbar = ttk.Scrollbar(self.left_frame, orient=tk.VERTICAL, command=self.canvas.yview)
+./gui.py:        self.thumb_frame = ttk.Frame(self.canvas)
+./gui.py:
+./gui.py:        self.thumb_frame.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+./gui.py:        self.canvas.create_window((0, 0), window=self.thumb_frame, anchor="nw")
+./gui.py:        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+./gui.py:
+./gui.py:        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+./gui.py:        self.scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+./gui.py:
+./gui.py:        self.right_frame = ttk.Frame(self.paned)
+./gui.py:        self.paned.add(self.right_frame, weight=2)
+./gui.py:
+./gui.py:        self.match_label = ttk.Label(self.right_frame)
+./gui.py:        self.match_label.pack(expand=True, fill=tk.BOTH)
+./gui.py:
+./gui.py:        self.reset_btn = ttk.Button(self.right_frame, text="Reset Selection", command=self.reset_selection)
+./gui.py:        self.reset_btn.pack(pady=10)
+./gui.py:
+./gui.py:        self.thumb_refs = []
+./gui.py:        self.keypoints = None
+./gui.py:        self.descriptors = None
+./gui.py:        self.K = None
+./gui.py:        self.selected_indices = []
+./gui.py:        self.image_paths = []
+./gui.py:
+./gui.py:    def set_data(self, keypoints, descriptors, K):
+./gui.py:        self.keypoints = keypoints
+./gui.py:        self.descriptors = descriptors
+./gui.py:        self.K = K
+./gui.py:
+./gui.py:    def set_image_paths(self, paths):
+./gui.py:        self.image_paths = paths
+./gui.py:
+./gui.py:    def add_image(self, img_array, title=""):
+./gui.py:        idx = len(self.thumb_refs)
+./gui.py:        img_rgb = cv2.cvtColor(img_array, cv2.COLOR_BGR2RGB)
+./gui.py:        h, w = img_rgb.shape[:2]
+./gui.py:        scale = min(150/w, 100/h)
+./gui.py:        new_w, new_h = int(w*scale), int(h*scale)
+./gui.py:        img_small = cv2.resize(img_rgb, (new_w, new_h))
+./gui.py:        img_tk = ImageTk.PhotoImage(Image.fromarray(img_small))
+./gui.py:
+./gui.py:        frame = ttk.Frame(self.thumb_frame)
+./gui.py:        frame.pack(side=tk.TOP, fill=tk.X, pady=4, padx=4)
+./gui.py:
+./gui.py:        label = ttk.Label(frame, image=img_tk)
+./gui.py:        label.image = img_tk
+./gui.py:        label.pack(side=tk.LEFT, padx=5)
+./gui.py:
+./gui.py:        ttk.Label(frame, text=title).pack(side=tk.LEFT, padx=5)
+./gui.py:
+./gui.py:        label.bind("<Button-1>", lambda e, i=idx: self.on_thumbnail_click(i))
+./gui.py:
+./gui.py:        self.thumb_refs.append((frame, label, idx))
+./gui.py:
+./gui.py:    def on_thumbnail_click(self, idx):
+./gui.py:        if self.keypoints is None:
+./gui.py:            return
+./gui.py:        if idx in self.selected_indices:
+./gui.py:            self.selected_indices.remove(idx)
+./gui.py:            self._update_thumb_highlight()
+./gui.py:        else:
+./gui.py:            if len(self.selected_indices) < 2:
+./gui.py:                self.selected_indices.append(idx)
+./gui.py:                self._update_thumb_highlight()
+./gui.py:                if len(self.selected_indices) == 2:
+./gui.py:                    self.show_matches()
+./gui.py:
+./gui.py:    def _update_thumb_highlight(self):
+./gui.py:        for frame, label, i in self.thumb_refs:
+./gui.py:            if i in self.selected_indices:
+./gui.py:                frame.config(relief=tk.SOLID, borderwidth=2)
+./gui.py:            else:
+./gui.py:                frame.config(relief=tk.FLAT, borderwidth=0)
+./gui.py:
+./gui.py:    def show_matches(self):
+./gui.py:        if len(self.selected_indices) != 2:
+./gui.py:            return
+./gui.py:        i, j = self.selected_indices
+./gui.py:        desc_i = self.descriptors[i]
+./gui.py:        desc_j = self.descriptors[j]
+./gui.py:        kp_i = self.keypoints[i]
+./gui.py:        kp_j = self.keypoints[j]
+./gui.py:
+./gui.py:        matcher = FeatureMatcher(ratio_thresh=0.75, ransac_thresh=5.0)
+./gui.py:        matches = matcher.match(desc_i, desc_j, kp_i, kp_j)
+./gui.py:        if len(matches) == 0:
+./gui.py:            self.match_label.config(text="No matches found.")
+./gui.py:            return
+./gui.py:
+./gui.py:        inliers = matcher.geometric_verification(matches, kp_i, kp_j, self.K)
+./gui.py:        if len(inliers) == 0:
+./gui.py:            inliers = matches
+./gui.py:
+./gui.py:        good_matches = [cv2.DMatch(ij[0], ij[1], 0) for ij in inliers]
+./gui.py:
+./gui.py:        img_i = cv2.imread(self.image_paths[i])
+./gui.py:        img_j = cv2.imread(self.image_paths[j])
+./gui.py:        if img_i is None or img_j is None:
+./gui.py:            return
+./gui.py:        img_matches = cv2.drawMatches(img_i, kp_i, img_j, kp_j, good_matches, None,
+./gui.py:                                      flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS)
+./gui.py:
+./gui.py:        img_matches_rgb = cv2.cvtColor(img_matches, cv2.COLOR_BGR2RGB)
+./gui.py:        h, w = img_matches_rgb.shape[:2]
+./gui.py:        max_w, max_h = 800, 600
+./gui.py:        if w > max_w or h > max_h:
+./gui.py:            scale = min(max_w/w, max_h/h)
+./gui.py:            new_w, new_h = int(w*scale), int(h*scale)
+./gui.py:            img_matches_rgb = cv2.resize(img_matches_rgb, (new_w, new_h))
+./gui.py:        img_tk = ImageTk.PhotoImage(Image.fromarray(img_matches_rgb))
+./gui.py:        self.match_label.config(image=img_tk, text="")
+./gui.py:        self.match_label.image = img_tk
+./gui.py:
+./gui.py:    def reset_selection(self):
+./gui.py:        self.selected_indices = []
+./gui.py:        self._update_thumb_highlight()
+./gui.py:        self.match_label.config(image="", text="Select two images to view matches.")
+./gui.py:
+./gui.py:
+./gui.py:class SfMGUI:
+./gui.py:    def __init__(self, root):
+./gui.py:        self.root = root
+./gui.py:        root.title("Orivix - SfM Pipeline Control Panel")
+./gui.py:        root.geometry("1400x900")
+./gui.py:        root.minsize(1200, 700)
+./gui.py:
+./gui.py:        self.style = ttk.Style()
+./gui.py:        if 'clam' in self.style.theme_names():
+./gui.py:            self.style.theme_use('clam')
+./gui.py:            
+./gui.py:        bg_color = "#f4f4f4"
+./gui.py:        self.root.configure(bg=bg_color)
+./gui.py:        
+./gui.py:        self.style.configure('.', background=bg_color, font=('Segoe UI', 10))
+./gui.py:        self.style.configure('TFrame', background=bg_color)
+./gui.py:        self.style.configure('TLabel', background=bg_color, font=('Segoe UI', 10))
+./gui.py:        self.style.configure('TCheckbutton', background=bg_color, font=('Segoe UI', 10))
+./gui.py:        
+./gui.py:        self.style.configure('TLabelframe', background=bg_color, padding=15)
+./gui.py:        self.style.configure('TLabelframe.Label', font=('Segoe UI', 11, 'bold'), foreground="#333333", background=bg_color)
+./gui.py:        
+./gui.py:        self.style.configure('TNotebook', background=bg_color, borderwidth=0)
+./gui.py:        self.style.configure('TNotebook.Tab', font=('Segoe UI', 10), padding=[15, 5])
+./gui.py:        self.style.map('TNotebook.Tab', 
+./gui.py:                       background=[('selected', '#ffffff'), ('active', '#e8e8e8')],
+./gui.py:                       expand=[('selected', [1, 1, 1, 0])])
+./gui.py:                       
+./gui.py:        self.style.configure('TButton', font=('Segoe UI', 10), padding=5, focuscolor=bg_color)
+./gui.py:        self.style.configure('Accent.TButton', font=('Segoe UI', 11, 'bold'), foreground='white', background='#0067c0')
+./gui.py:        self.style.map('Accent.TButton', background=[('active', '#005ea6')])
+./gui.py:        
+./gui.py:        self.style.configure('Launch.TButton', font=('Segoe UI', 14, 'bold'), foreground='white', background='#28a745', padding=15)
+./gui.py:        self.style.map('Launch.TButton', background=[('active', '#218838'), ('disabled', '#cccccc')])
+./gui.py:        
+./gui.py:        self.style.configure('TEntry', padding=5)
+./gui.py:
+./gui.py:        self.image_dir = tk.StringVar()
+./gui.py:        self.output_dir = tk.StringVar(value="./results")
+./gui.py:        self.focal_length = tk.StringVar()
+./gui.py:        self.num_features = tk.IntVar(value=5000)
+./gui.py:        self.ratio_thresh = tk.DoubleVar(value=0.75)
+./gui.py:        self.ransac_thresh = tk.DoubleVar(value=5.0)
+./gui.py:        self.ba_iter = tk.IntVar(value=10)
+./gui.py:        self.use_gpu = tk.BooleanVar(value=GPU_DENSE_AVAILABLE)
+./gui.py:        self.use_hybrid = tk.BooleanVar(value=False)
+./gui.py:
+./gui.py:        self.min_matches = tk.IntVar(value=20)
+./gui.py:        self.min_inliers = tk.IntVar(value=10)
+./gui.py:        self.min_pnp_matches = tk.IntVar(value=15)
+./gui.py:        self.pnp_reproj_error = tk.DoubleVar(value=8.0)
+./gui.py:        self.min_pnp_inliers = tk.IntVar(value=8)
+./gui.py:        self.match_2d3d_ratio = tk.DoubleVar(value=0.7)
+./gui.py:
+./gui.py:        self.status_text = tk.StringVar(value="Ready")
+./gui.py:        self.controls_enabled = True
+./gui.py:        self.current_pc_data = None
+./gui.py:
+./gui.py:        self.create_widgets()
+./gui.py:
+./gui.py:        self.log_redirector = TextRedirector(self.log_text)
+./gui.py:        sys.stdout = self.log_redirector
+./gui.py:
+./gui.py:    def create_widgets(self):
+./gui.py:        mainframe = ttk.Frame(self.root, padding="20")
+./gui.py:        mainframe.pack(fill=tk.BOTH, expand=True)
+./gui.py:
+./gui.py:        control_frame = ttk.LabelFrame(mainframe, text="Pipeline Settings")
+./gui.py:        control_frame.pack(fill=tk.X, pady=(0,15))
+./gui.py:
+./gui.py:        row0 = ttk.Frame(control_frame)
+./gui.py:        row0.pack(fill=tk.X, pady=8)
+./gui.py:        ttk.Label(row0, text="Image folder:", width=15).pack(side=tk.LEFT)
+./gui.py:        ttk.Entry(row0, textvariable=self.image_dir, width=50).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+./gui.py:        ttk.Button(row0, text="Browse", command=self.browse_image_dir).pack(side=tk.LEFT, padx=5)
+./gui.py:        self.run_button = ttk.Button(row0, text="▶ Start Pipeline", command=self.run_pipeline,
+./gui.py:                                      style='Accent.TButton', width=18)
+./gui.py:        self.run_button.pack(side=tk.RIGHT, padx=10)
+./gui.py:
+./gui.py:        row1 = ttk.Frame(control_frame)
+./gui.py:        row1.pack(fill=tk.X, pady=8)
+./gui.py:        ttk.Label(row1, text="Output folder:", width=15).pack(side=tk.LEFT)
+./gui.py:        ttk.Entry(row1, textvariable=self.output_dir, width=50).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+./gui.py:        ttk.Button(row1, text="Browse", command=self.browse_output_dir).pack(side=tk.LEFT, padx=5)
+./gui.py:
+./gui.py:        row2 = ttk.Frame(control_frame)
+./gui.py:        row2.pack(fill=tk.X, pady=8)
+./gui.py:        ttk.Label(row2, text="Focal length (px):", width=15).pack(side=tk.LEFT)
+./gui.py:        focal_entry = ttk.Entry(row2, textvariable=self.focal_length, width=20)
+./gui.py:        focal_entry.pack(side=tk.LEFT, padx=5)
+./gui.py:        ttk.Label(row2, text="(Leave empty for auto-calculation)").pack(side=tk.LEFT)
+./gui.py:        ToolTip(focal_entry, "What it is: The focal length of the camera in pixels.\nWhat it does: Used to initialize the camera matrix. If left empty, it is estimated based on image dimensions.")
+./gui.py:
+./gui.py:        self.param_notebook = ttk.Notebook(control_frame)
+./gui.py:        self.param_notebook.pack(fill=tk.X, pady=15)
+./gui.py:
+./gui.py:        basic_frame = ttk.Frame(self.param_notebook, padding=10)
+./gui.py:        self.param_notebook.add(basic_frame, text="Basic Parameters")
+./gui.py:        self.create_basic_tab(basic_frame)
+./gui.py:
+./gui.py:        adv_frame = ttk.Frame(self.param_notebook, padding=10)
+./gui.py:        self.param_notebook.add(adv_frame, text="Advanced Parameters")
+./gui.py:        self.create_advanced_tab(adv_frame)
+./gui.py:
+./gui.py:        toggles_frame = ttk.Frame(control_frame)
+./gui.py:        toggles_frame.pack(fill=tk.X, pady=8)
+./gui.py:        
+./gui.py:        self.hybrid_check = ttk.Checkbutton(toggles_frame, text="Use Hybrid Point‑Line SfM", variable=self.use_hybrid)
+./gui.py:        self.hybrid_check.pack(side=tk.LEFT, padx=(0, 20))
+./gui.py:        ToolTip(self.hybrid_check, "What it is: Enables line features alongside standard point features.\nWhat it does: Can improve reconstruction in textureless or architectural environments.")
+./gui.py:
+./gui.py:        self.gpu_check = ttk.Checkbutton(toggles_frame, text="Use GPU for dense reconstruction", variable=self.use_gpu)
+./gui.py:        self.gpu_check.pack(side=tk.LEFT)
+./gui.py:        if not GPU_DENSE_AVAILABLE:
+./gui.py:            self.gpu_check.config(state=tk.DISABLED)
+./gui.py:            self.use_gpu.set(False)
+./gui.py:
+./gui.py:        self.progress = ttk.Progressbar(mainframe, mode='indeterminate')
+./gui.py:        self.progress.pack(fill=tk.X, pady=(0, 10))
+./gui.py:
+./gui.py:        self.notebook = ttk.Notebook(mainframe)
+./gui.py:        self.notebook.pack(fill=tk.BOTH, expand=True)
+./gui.py:
+./gui.py:        log_frame = ttk.Frame(self.notebook, padding=5)
+./gui.py:        self.notebook.add(log_frame, text="System Log")
+./gui.py:        self.create_log_tab(log_frame)
+./gui.py:
+./gui.py:        gallery_frame = ttk.Frame(self.notebook, padding=5)
+./gui.py:        self.notebook.add(gallery_frame, text="SIFT Gallery")
+./gui.py:        self.create_gallery_tab(gallery_frame)
+./gui.py:
+./gui.py:        pc_frame = ttk.Frame(self.notebook, padding=5)
+./gui.py:        self.notebook.add(pc_frame, text="Orivix 3D Viewer")
+./gui.py:        self.create_pointcloud_tab(pc_frame)
+./gui.py:
+./gui.py:        status_frame = ttk.Frame(self.root, padding=(10, 5))
+./gui.py:        status_frame.pack(side=tk.BOTTOM, fill=tk.X)
+./gui.py:        ttk.Label(status_frame, textvariable=self.status_text, font=('Segoe UI', 9)).pack(side=tk.LEFT)
+./gui.py:
+./gui.py:    def create_basic_tab(self, parent):
+./gui.py:        left = ttk.Frame(parent)
+./gui.py:        left.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5, pady=5)
+./gui.py:        right = ttk.Frame(parent)
+./gui.py:        right.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=5, pady=5)
+./gui.py:
+./gui.py:        ttk.Label(left, text="SIFT features:").grid(row=0, column=0, sticky=tk.W, pady=5)
+./gui.py:        entry = ttk.Entry(left, textvariable=self.num_features, width=15)
+./gui.py:        entry.grid(row=0, column=1, padx=10)
+./gui.py:        ToolTip(entry, "What it is: The target number of SIFT keypoints to extract per image (Default: 5000).\nWhat it does: Higher values capture more detail for denser point clouds, but significantly increase matching time and memory usage.")
+./gui.py:
+./gui.py:        ttk.Label(left, text="Lowe's ratio:").grid(row=1, column=0, sticky=tk.W, pady=5)
+./gui.py:        entry = ttk.Entry(left, textvariable=self.ratio_thresh, width=15)
+./gui.py:        entry.grid(row=1, column=1, padx=10)
+./gui.py:        ToolTip(entry, "What it is: The ratio test threshold used to filter ambiguous feature matches (Default: 0.75).\nWhat it does: Lower values are stricter, keeping only highly distinct matches but potentially discarding valid ones. Higher values allow more matches but risk errors.")
+./gui.py:
+./gui.py:        ttk.Label(right, text="RANSAC thresh (px):").grid(row=0, column=0, sticky=tk.W, pady=5)
+./gui.py:        entry = ttk.Entry(right, textvariable=self.ransac_thresh, width=15)
+./gui.py:        entry.grid(row=0, column=1, padx=10)
+./gui.py:        ToolTip(entry, "What it is: Pixel error threshold for RANSAC fundamental matrix estimation (Default: 5.0).\nWhat it does: Determines how much geometric error is tolerated. Smaller values are stricter, filtering out more outliers for a cleaner reconstruction.")
+./gui.py:
+./gui.py:        ttk.Label(right, text="BA iterations:").grid(row=1, column=0, sticky=tk.W, pady=5)
+./gui.py:        entry = ttk.Entry(right, textvariable=self.ba_iter, width=15)
+./gui.py:        entry.grid(row=1, column=1, padx=10)
+./gui.py:        ToolTip(entry, "What it is: Maximum iterations for the Bundle Adjustment optimization phase (Default: 10).\nWhat it does: Optimizes camera poses and 3D points. More iterations yield higher accuracy but slow down the final optimization step.")
+./gui.py:
+./gui.py:    def create_advanced_tab(self, parent):
+./gui.py:        left = ttk.Frame(parent)
+./gui.py:        left.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5, pady=5)
+./gui.py:        right = ttk.Frame(parent)
+./gui.py:        right.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=5, pady=5)
+./gui.py:
+./gui.py:        ttk.Label(left, text="Min matches per pair:").grid(row=0, column=0, sticky=tk.W, pady=5)
+./gui.py:        entry = ttk.Entry(left, textvariable=self.min_matches, width=15)
+./gui.py:        entry.grid(row=0, column=1, padx=10)
+./gui.py:        ToolTip(entry, "What it is: Minimum raw descriptor matches needed between two images (Default: 20).\nWhat it does: Prevents processing of poorly overlapping images. Lowering it evaluates more image pairs, but increases the risk of false connections.")
+./gui.py:
+./gui.py:        ttk.Label(left, text="Min inliers after F:").grid(row=1, column=0, sticky=tk.W, pady=5)
+./gui.py:        entry = ttk.Entry(left, textvariable=self.min_inliers, width=15)
+./gui.py:        entry.grid(row=1, column=1, padx=10)
+./gui.py:        ToolTip(entry, "What it is: Minimum geometrically verified matches (inliers) required to accept a pair (Default: 10).\nWhat it does: Ensures only robustly matched pairs are used. Lowering it allows weaker connections, which might cause camera drift.")
+./gui.py:
+./gui.py:        ttk.Label(left, text="Min 2D-3D for PnP:").grid(row=2, column=0, sticky=tk.W, pady=5)
+./gui.py:        entry = ttk.Entry(left, textvariable=self.min_pnp_matches, width=15)
+./gui.py:        entry.grid(row=2, column=1, padx=10)
+./gui.py:        ToolTip(entry, "What it is: Minimum 2D-3D correspondences required to attempt registering a new camera (Default: 15).\nWhat it does: Lower values allow cameras with less overlap to be added to the scene, but greatly risk inaccurate camera placement.")
+./gui.py:
+./gui.py:        ttk.Label(right, text="PnP reproj error (px):").grid(row=0, column=0, sticky=tk.W, pady=5)
+./gui.py:        entry = ttk.Entry(right, textvariable=self.pnp_reproj_error, width=15)
+./gui.py:        entry.grid(row=0, column=1, padx=10)
+./gui.py:        ToolTip(entry, "What it is: Maximum allowed reprojection error in pixels during camera registration (Default: 8.0).\nWhat it does: Larger values tolerate more noise during placement, while smaller values enforce strict accuracy.")
+./gui.py:
+./gui.py:        ttk.Label(right, text="Min PnP inliers:").grid(row=1, column=0, sticky=tk.W, pady=5)
+./gui.py:        entry = ttk.Entry(right, textvariable=self.min_pnp_inliers, width=15)
+./gui.py:        entry.grid(row=1, column=1, padx=10)
+./gui.py:        ToolTip(entry, "What it is: Minimum verified inliers required after PnP to permanently accept a camera's pose (Default: 8).\nWhat it does: A higher value ensures cameras are only added when confidently placed, preventing corrupted scene structures.")
+./gui.py:
+./gui.py:        ttk.Label(right, text="2D-3D match ratio:").grid(row=2, column=0, sticky=tk.W, pady=5)
+./gui.py:        entry = ttk.Entry(right, textvariable=self.match_2d3d_ratio, width=15)
+./gui.py:        entry.grid(row=2, column=1, padx=10)
+./gui.py:        ToolTip(entry, "What it is: Descriptor distance ratio threshold for matching 2D features to existing 3D points (Default: 0.7).\nWhat it does: Controls how easily new images link to the existing 3D model. Higher values connect more images but risk incorrect alignments.")
+./gui.py:
+./gui.py:    def create_log_tab(self, parent):
+./gui.py:        frame = ttk.Frame(parent)
+./gui.py:        frame.pack(fill=tk.BOTH, expand=True)
+./gui.py:        self.log_text = tk.Text(frame, wrap=tk.WORD, font=("Consolas", 10), bg='#1e1e1e', fg='#cccccc', relief=tk.FLAT, padx=10, pady=10)
+./gui.py:        scrollbar = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=self.log_text.yview)
+./gui.py:        self.log_text.configure(yscrollcommand=scrollbar.set)
+./gui.py:        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+./gui.py:        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+./gui.py:
+./gui.py:    def create_gallery_tab(self, parent):
+./gui.py:        self.gallery = GalleryFrame(parent)
+./gui.py:        self.gallery.pack(fill=tk.BOTH, expand=True)
+./gui.py:
+./gui.py:    def create_pointcloud_tab(self, parent):
+./gui.py:        frame = ttk.Frame(parent)
+./gui.py:        frame.pack(fill=tk.BOTH, expand=True)
+./gui.py:        
+./gui.py:        center_frame = ttk.Frame(frame)
+./gui.py:        center_frame.place(relx=0.5, rely=0.5, anchor=tk.CENTER)
+./gui.py:        
+./gui.py:        ttk.Label(center_frame, text="Interactive 3D Point Cloud Viewer", font=("Segoe UI", 18, "bold")).pack(pady=(0, 10))
+./gui.py:        
+./gui.py:        self.viewer_status_label = ttk.Label(center_frame, text="Run the pipeline to generate a 3D model.", font=("Segoe UI", 12), foreground="#666666")
+./gui.py:        self.viewer_status_label.pack(pady=(0, 30))
+./gui.py:        
+./gui.py:        self.launch_viewer_btn = ttk.Button(
+./gui.py:            center_frame, 
+./gui.py:            text="Launch High-Performance 3D Viewer (Open3D)", 
+./gui.py:            style='Launch.TButton',
+./gui.py:            command=self.launch_open3d_viewer,
+./gui.py:            state=tk.DISABLED
+./gui.py:        )
+./gui.py:        self.launch_viewer_btn.pack(ipady=10, ipadx=20)
+./gui.py:
+./gui.py:    def browse_image_dir(self):
+./gui.py:        dirname = filedialog.askdirectory(title="Select Image Folder")
+./gui.py:        if dirname:
+./gui.py:            self.image_dir.set(dirname)
+./gui.py:
+./gui.py:    def browse_output_dir(self):
+./gui.py:        dirname = filedialog.askdirectory(title="Select Output Folder")
+./gui.py:        if dirname:
+./gui.py:            self.output_dir.set(dirname)
+./gui.py:
+./gui.py:    def log(self, message):
+./gui.py:        self.log_text.insert(tk.END, message + "\n")
+./gui.py:        self.log_text.see(tk.END)
+./gui.py:        self.root.update_idletasks()
+./gui.py:
+./gui.py:    def show_pointcloud(self, points, colors, poses=None, image_indices=None):
+./gui.py:        self.current_pc_data = (points, colors, poses)
+./gui.py:        
+./gui.py:        self.viewer_status_label.config(text="Reconstruction complete. Ready to visualize.", foreground="#28a745")
+./gui.py:        self.launch_viewer_btn.config(state=tk.NORMAL)
+./gui.py:        
+./gui.py:        self.log("Ready to view in Open3D. Click the Launch button in the Orivix 3D Viewer tab.")
+./gui.py:
+./gui.py:    def launch_open3d_viewer(self):
+./gui.py:        if self.current_pc_data is None:
+./gui.py:            return
+./gui.py:            
+./gui.py:        points, colors, poses = self.current_pc_data
+./gui.py:        self.log("Launching Open3D high-performance interactive viewer...")
+./gui.py:        
+./gui.py:        pcd = o3d.geometry.PointCloud()
+./gui.py:        pcd.points = o3d.utility.Vector3dVector(points)
+./gui.py:        if colors is not None:
+./gui.py:            pcd.colors = o3d.utility.Vector3dVector(colors / 255.0)
+./gui.py:            
+./gui.py:        geometries = [pcd]
+./gui.py:        
+./gui.py:        if poses is not None:
+./gui.py:            for R, t in poses:
+./gui.py:                cam_frame = o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.5)
+./gui.py:                cam_center = -R.T @ t
+./gui.py:                transform = np.eye(4)
+./gui.py:                transform[:3, :3] = R.T
+./gui.py:                transform[:3, 3] = cam_center
+./gui.py:                cam_frame.transform(transform)
+./gui.py:                geometries.append(cam_frame)
+./gui.py:                
+./gui.py:        o3d.visualization.draw_geometries(
+./gui.py:            geometries, 
+./gui.py:            window_name="Orivix High-Performance 3D Viewer", 
+./gui.py:            width=1280, 
+./gui.py:            height=720,
+./gui.py:            point_show_normal=False
+./gui.py:        )
+./gui.py:
+./gui.py:    def toggle_controls(self, enabled):
+./gui.py:        state = tk.NORMAL if enabled else tk.DISABLED
+./gui.py:        for child in self.root.winfo_children():
+./gui.py:            if isinstance(child, (ttk.Entry, ttk.Button, ttk.Checkbutton)):
+./gui.py:                try:
+./gui.py:                    child.config(state=state)
+./gui.py:                except:
+./gui.py:                    pass
+./gui.py:        self.run_button.config(state=state if not enabled else tk.NORMAL)
+./gui.py:        self.controls_enabled = enabled
+./gui.py:
+./gui.py:    def run_pipeline(self):
+./gui.py:        self.toggle_controls(False)
+./gui.py:        self.launch_viewer_btn.config(state=tk.DISABLED)
+./gui.py:        self.viewer_status_label.config(text="Processing...", foreground="#666666")
+./gui.py:        self.progress.start()
+./gui.py:        self.status_text.set("Running...")
+./gui.py:        self.log_text.delete(1.0, tk.END)
+./gui.py:        self.gallery.reset_selection()
+./gui.py:
+./gui.py:        thread = threading.Thread(target=self._pipeline_thread)
+./gui.py:        thread.daemon = True
+./gui.py:        thread.start()
+./gui.py:
+./gui.py:    def _pipeline_thread(self):
+./gui.py:        try:
+./gui.py:            img_dir = self.image_dir.get()
+./gui.py:            out_dir = self.output_dir.get()
+./gui.py:            focal_str = self.focal_length.get().strip()
+./gui.py:            focal = float(focal_str) if focal_str else None
+./gui.py:            num_feat = self.num_features.get()
+./gui.py:            ratio = self.ratio_thresh.get()
+./gui.py:            ransac = self.ransac_thresh.get()
+./gui.py:            ba_iter = self.ba_iter.get()
+./gui.py:            use_gpu = self.use_gpu.get()
+./gui.py:            use_hybrid = self.use_hybrid.get()
+./gui.py:
+./gui.py:            min_matches = self.min_matches.get()
+./gui.py:            min_inliers = self.min_inliers.get()
+./gui.py:            min_pnp_matches = self.min_pnp_matches.get()
+./gui.py:            pnp_reproj_error = self.pnp_reproj_error.get()
+./gui.py:            min_pnp_inliers = self.min_pnp_inliers.get()
+./gui.py:            match_2d3d_ratio = self.match_2d3d_ratio.get()
+./gui.py:
+./gui.py:            if not img_dir:
+./gui.py:                self.log("ERROR: Please select an image folder.")
+./gui.py:                return
+./gui.py:            image_paths = get_image_files(img_dir)
+./gui.py:            if len(image_paths) < 2:
+./gui.py:                self.log("ERROR: Need at least 2 images.")
+./gui.py:                return
+./gui.py:            self.log(f"Found {len(image_paths)} images.")
+./gui.py:
+./gui.py:            run_dir = get_next_run_dir(out_dir)
+./gui.py:            self.log(f"Results will be saved in: {run_dir}")
+./gui.py:
+./gui.py:            images = []
+./gui.py:            valid_paths = []
+./gui.py:            for p in image_paths:
+./gui.py:                img = cv2.imread(p)
+./gui.py:                if img is not None:
+./gui.py:                    images.append(img)
+./gui.py:                    valid_paths.append(p)
+./gui.py:                else:
+./gui.py:                    self.log(f"Warning: Could not load {p}")
+./gui.py:            if len(images) < 2:
+./gui.py:                self.log("ERROR: Not enough valid images.")
+./gui.py:                return
+./gui.py:            self.log(f"Loaded {len(images)} images.")
+./gui.py:
+./gui.py:            self.root.after(0, self.gallery.set_image_paths, valid_paths)
+./gui.py:
+./gui.py:            if focal is None:
+./gui.py:                h, w = images[0].shape[:2]
+./gui.py:                focal = max(h, w) * 1.2
+./gui.py:            principal = (images[0].shape[1]/2, images[0].shape[0]/2)
+./gui.py:            camera = Camera(focal, principal)
+./gui.py:
+./gui.py:            self.log("Extracting SIFT features...")
+./gui.py:            extractor = SIFTExtractor(n_features=num_feat)
+./gui.py:            keypoints = []
+./gui.py:            descriptors = []
+./gui.py:            for idx, img in enumerate(images):
+./gui.py:                kp, desc = extractor.extract(img)
+./gui.py:                keypoints.append(kp)
+./gui.py:                descriptors.append(desc)
+./gui.py:                vis = cv2.drawKeypoints(img, kp, None, flags=cv2.DRAW_MATCHES_FLAGS_DRAW_RICH_KEYPOINTS)
+./gui.py:                self.root.after(0, self.gallery.add_image, vis, f"Image {idx}")
+./gui.py:
+./gui.py:            self.root.after(0, self.gallery.set_data, keypoints, descriptors, camera.K)
+./gui.py:
+./gui.py:            lines_list = []
+./gui.py:            line_descriptors_list = []
+./gui.py:            if use_hybrid:
+./gui.py:                self.log("Extracting lines and computing line descriptors...")
+./gui.py:                for idx, img in enumerate(images):
+./gui.py:                    lines = extract_lines(img)
+./gui.py:                    lines_list.append(lines)
+./gui.py:                    if len(lines) > 0:
+./gui.py:                        line_desc = compute_line_descriptors(img, lines, extractor)
+./gui.py:                    else:
+./gui.py:                        line_desc = np.array([])
+./gui.py:                    line_descriptors_list.append(line_desc)
+./gui.py:                self.log(f"Lines extracted. Total lines: {sum(len(l) for l in lines_list)}")
+./gui.py:            else:
+./gui.py:                lines_list = [[] for _ in images]
+./gui.py:                line_descriptors_list = [[] for _ in images]
+./gui.py:
+./gui.py:            self.log("Matching images...")
+./gui.py:            matcher = FeatureMatcher(ratio_thresh=ratio, ransac_thresh=ransac)
+./gui.py:            match_graph = {}
+./gui.py:            n = len(images)
+./gui.py:            for i in range(n):
+./gui.py:                for j in range(i+1, n):
+./gui.py:                    matches = matcher.match(descriptors[i], descriptors[j], keypoints[i], keypoints[j])
+./gui.py:                    if len(matches) > min_matches:
+./gui.py:                        inliers = matcher.geometric_verification(matches, keypoints[i], keypoints[j], camera.K)
+./gui.py:                        if len(inliers) > min_inliers:
+./gui.py:                            match_graph[(i, j)] = inliers
+./gui.py:            self.log(f"Matching done. {len(match_graph)} point pairs.")
+./gui.py:
+./gui.py:            line_match_data = []
+./gui.py:            if use_hybrid and any(len(l) > 0 for l in lines_list):
+./gui.py:                self.log("Matching lines...")
+./gui.py:                line_matcher = LineMatcher()
+./gui.py:                for i in range(n):
+./gui.py:                    for j in range(i+1, n):
+./gui.py:                        if (i,j) in match_graph or (j,i) in match_graph:
+./gui.py:                            if len(lines_list[i]) == 0 or len(lines_list[j]) == 0:
+./gui.py:                                continue
+./gui.py:                            matches, pts1, pts2 = line_matcher.match(
+./gui.py:                                images[i], images[j],
+./gui.py:                                keypoints[i], keypoints[j],
+./gui.py:                                descriptors[i], descriptors[j],
+./gui.py:                                lines_list[i], lines_list[j]
+./gui.py:                            )
+./gui.py:                            if len(matches) > 0:
+./gui.py:                                line_match_data.append((i, j, matches, pts1, pts2))
+./gui.py:                self.log(f"Line matching done. {len(line_match_data)} line matches.")
+./gui.py:
+./gui.py:            self.log("Running incremental SfM...")
+./gui.py:            sfm = IncrementalSfM(camera)
+./gui.py:            sfm.run(images, keypoints, descriptors,
+./gui.py:                    lines_list, line_descriptors_list,
+./gui.py:                    match_graph, line_match_data,
+./gui.py:                    min_pnp_matches=min_pnp_matches,
+./gui.py:                    pnp_reproj_error=pnp_reproj_error,
+./gui.py:                    min_pnp_inliers=min_pnp_inliers,
+./gui.py:                    match_2d3d_ratio=match_2d3d_ratio)
+./gui.py:
+./gui.py:            if len(sfm.tracks) == 0:
+./gui.py:                self.log("ERROR: No points reconstructed.")
+./gui.py:                return
+./gui.py:
+./gui.py:            orig_to_pose = {orig_idx: p_idx for p_idx, orig_idx in enumerate(sfm.image_indices)}
+./gui.py:
+./gui.py:            if use_hybrid and len(sfm.line_tracks) > 0:
+./gui.py:                self.log("Running hybrid bundle adjustment (points + lines)...")
+./gui.py:                point_obs = []
+./gui.py:                for pt_idx, obs in enumerate(sfm.track_observations):
+./gui.py:                    for orig_img_idx, feat_idx in obs.items():
+./gui.py:                        if orig_img_idx in orig_to_pose:
+./gui.py:                            pose_idx = orig_to_pose[orig_img_idx]
+./gui.py:                            kp = keypoints[orig_img_idx][feat_idx].pt
+./gui.py:                            point_obs.append((pt_idx, pose_idx, kp[0], kp[1]))
+./gui.py:                line_obs = []
+./gui.py:                for line_idx, obs in enumerate(sfm.line_observations):
+./gui.py:                    for orig_img_idx, line_id in obs.items():
+./gui.py:                        if orig_img_idx in orig_to_pose:
+./gui.py:                            pose_idx = orig_to_pose[orig_img_idx]
+./gui.py:                            if orig_img_idx < len(lines_list) and line_id < len(lines_list[orig_img_idx]):
+./gui.py:                                line_2d = lines_list[orig_img_idx][line_id]
+./gui.py:                                line_2d_array = np.array([line_2d[0], line_2d[1]])
+./gui.py:                                line_obs.append((line_idx, pose_idx, line_2d_array))
+./gui.py:                            else:
+./gui.py:                                self.log(f"Warning: line observation index out of range for camera {orig_img_idx}")
+./gui.py:
+./gui.py:                sfm.poses, sfm.tracks, sfm.line_tracks = hybrid_bundle_adjustment(
+./gui.py:                    camera, sfm.poses, sfm.tracks, sfm.line_tracks,
+./gui.py:                    point_obs, line_obs, max_nfev=ba_iter
+./gui.py:                )
+./gui.py:                self.log("Hybrid BA completed.")
+./gui.py:            else:
+./gui.py:                self.log("Running point-only bundle adjustment...")
+./gui.py:                observations = []
+./gui.py:                for pt_idx, obs in enumerate(sfm.track_observations):
+./gui.py:                    for orig_img_idx, feat_idx in obs.items():
+./gui.py:                        if orig_img_idx in orig_to_pose:
+./gui.py:                            pose_idx = orig_to_pose[orig_img_idx]
+./gui.py:                            kp = keypoints[orig_img_idx][feat_idx].pt
+./gui.py:                            observations.append((pt_idx, pose_idx, kp[0], kp[1]))
+./gui.py:                
+./gui.py:                sfm.poses, sfm.tracks = bundle_adjustment(
+./gui.py:                    camera, sfm.poses, sfm.tracks, observations, max_nfev=ba_iter
+./gui.py:                )
+./gui.py:
+./gui.py:            sparse_points = np.array(sfm.tracks)
+./gui.py:            sparse_colors = np.array(sfm.track_colors)
+./gui.py:            sparse_path = os.path.join(run_dir, 'sparse.ply')
+./gui.py:            write_ply(sparse_path, sparse_points, sparse_colors)
+./gui.py:            self.log(f"Sparse point cloud saved: {len(sparse_points)} points.")
+./gui.py:
+./gui.py:            if use_hybrid and len(sfm.line_tracks) > 0:
+./gui.py:                line_points = []
+./gui.py:                line_colors = []
+./gui.py:                for line, color in zip(sfm.line_tracks, sfm.line_track_colors):
+./gui.py:                    line_points.append(line[0])
+./gui.py:                    line_points.append(line[1])
+./gui.py:                    line_colors.append(color)
+./gui.py:                    line_colors.append(color)
+./gui.py:                line_points = np.array(line_points)
+./gui.py:                line_colors = np.array(line_colors)
+./gui.py:                line_path = os.path.join(run_dir, 'lines.ply')
+./gui.py:                write_ply(line_path, line_points, line_colors)
+./gui.py:                self.log(f"Line endpoints saved: {len(line_points)} points.")
+./gui.py:
+./gui.py:            if hasattr(sfm, 'image_indices') and len(sfm.image_indices) == len(sfm.poses):
+./gui.py:                cameras_path = os.path.join(run_dir, 'images.txt')
+./gui.py:                with open(cameras_path, 'w') as f:
+./gui.py:                    f.write("# Image list with two lines of data per image:\n")
+./gui.py:                    f.write("#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, IMAGE_NAME\n")
+./gui.py:                    f.write("#   POINTS2D[] as (X, Y, POINT3D_ID)\n")
+./gui.py:                    for cam_idx, (orig_img_idx, (R_mat, t_vec)) in enumerate(zip(sfm.image_indices, sfm.poses)):
+./gui.py:                        r = Rotation.from_matrix(R_mat)
+./gui.py:                        quat = r.as_quat()
+./gui.py:                        qw, qx, qy, qz = quat[3], quat[0], quat[1], quat[2]
+./gui.py:                        tx, ty, tz = t_vec
+./gui.py:                        image_name = os.path.basename(valid_paths[orig_img_idx])
+./gui.py:                        f.write(f"{cam_idx+1} {qw:.8f} {qx:.8f} {qy:.8f} {qz:.8f} {tx:.8f} {ty:.8f} {tz:.8f} 1 {image_name}\n")
+./gui.py:                        f.write("\n")
+./gui.py:                self.log(f"Camera poses saved to {cameras_path}")
+./gui.py:
+./gui.py:                cam_intrinsics_path = os.path.join(run_dir, 'cameras.txt')
+./gui.py:                with open(cam_intrinsics_path, 'w') as f:
+./gui.py:                    f.write("# Camera list with one line of data per camera:\n")
+./gui.py:                    f.write("#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]\n")
+./gui.py:                    width = images[0].shape[1]
+./gui.py:                    height = images[0].shape[0]
+./gui.py:                    fx = camera.K[0,0]
+./gui.py:                    fy = camera.K[1,1]
+./gui.py:                    cx = camera.K[0,2]
+./gui.py:                    cy = camera.K[1,2]
+./gui.py:                    f.write(f"1 PINHOLE {width} {height} {fx} {fy} {cx} {cy}\n")
+./gui.py:                self.log(f"Camera intrinsics saved to {cam_intrinsics_path}")
+./gui.py:            else:
+./gui.py:                self.log("Warning: image_indices not available or mismatch; camera poses not saved.")
+./gui.py:
+./gui.py:            self.root.after(0, self.show_pointcloud, sparse_points, sparse_colors, sfm.poses, sfm.image_indices)
+./gui.py:            self.log(f"All done. Results in {run_dir}")
+./gui.py:
+./gui.py:        except Exception as e:
+./gui.py:            import traceback
+./gui.py:            self.log(f"ERROR: {str(e)}")
+./gui.py:            traceback.print_exc(file=sys.stdout)
+./gui.py:        finally:
+./gui.py:            self.progress.stop()
+./gui.py:            self.root.after(0, self.toggle_controls, True)
+./gui.py:            self.status_text.set("Ready")
+./gui.py:'''
